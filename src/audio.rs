@@ -4,11 +4,15 @@
 //! control (`set_volume`, `set_pitch`, `pause`, ...) is lock-free and takes
 //! effect immediately, even while the sound is playing.
 //!
-//! The stream to the audio device comes and goes while the game runs: it's closed
-//! while the app is in the background or interrupted, which saves battery, and
-//! reopened if the device goes away, such as when a headset is unplugged. Playing
-//! sounds carry on from where they were each time, so games don't have to do
-//! anything about it.
+//! The stream to the audio device comes and goes while the game runs: it opens
+//! once the game makes its first sound, it's closed while the app is in the
+//! background or interrupted, which saves battery, and reopened if the device
+//! goes away, such as when a headset is unplugged. Playing sounds carry on from
+//! where they were each time, so games don't have to do anything about it.
+//!
+//! An open stream costs even when it plays nothing: its thread mixes silence
+//! around a hundred times a second, and the system's sound server and the sound
+//! card stay awake for it. So a game that never makes a sound never opens one.
 
 // `as f32` casts on samples are deliberate: rodio's `64bit` feature (which any
 // crate in the dependency graph may enable) makes `rodio::Sample` an `f64`.
@@ -242,6 +246,7 @@ impl std::fmt::Debug for Source {
 
 impl Source {
     fn new(data: SoundData, engine: Arc<Engine>, master: Arc<AtomicU32>) -> Self {
+        engine.wanted.store(true, Ordering::Relaxed);
         Source {
             data,
             controls: Arc::new(Controls {
@@ -423,6 +428,10 @@ struct Engine {
     playing: Mutex<Vec<Playing>>,
     /// The stream is closed on purpose and will be back.
     held: AtomicBool,
+    /// The game has made a sound, so it needs a stream.
+    wanted: AtomicBool,
+    /// A stream has been tried, whether or not it opened.
+    tried: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -432,10 +441,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Engine {
     /// Whether a sound can start now. Without a stream, a sound waits for it if
-    /// the stream is sure to come back or if it loops. A one-shot would be late
-    /// by the time a missing device turns up, so it's dropped.
+    /// the stream is sure to come back, if it's about to open for the first time,
+    /// or if the sound loops. A one-shot would be late by the time a missing
+    /// device turns up, so it's dropped.
     fn can_start(&self, looping: bool) -> bool {
-        looping || self.held.load(Ordering::Relaxed) || lock(&self.mixer).is_some()
+        looping
+            || self.held.load(Ordering::Relaxed)
+            || !self.tried.load(Ordering::Relaxed)
+            || lock(&self.mixer).is_some()
     }
 
     fn start(&self, sound: Playing) {
@@ -652,7 +665,7 @@ pub struct Audio {
 
 impl Audio {
     pub(crate) fn new() -> Self {
-        let mut audio = Audio {
+        let audio = Audio {
             engine: Arc::default(),
             sink: None,
             failed: Arc::default(),
@@ -661,11 +674,11 @@ impl Audio {
             master: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         };
         session::apply(audio.session);
-        audio.open_stream(Instant::now());
         audio
     }
 
     fn open_stream(&mut self, now: Instant) {
+        self.engine.tried.store(true, Ordering::Relaxed);
         let first_try = self.policy.search_all_devices();
         session::set_active(true);
         match open_sink(&self.failed, first_try) {
@@ -690,8 +703,9 @@ impl Audio {
         self.sink = None;
     }
 
-    /// Handles a failed stream or a device that may have turned up. Called once
-    /// per frame, so it's cheap unless something needs doing.
+    /// Opens the stream once the game has a sound, and handles a failed stream or
+    /// a device that may have turned up. Called once per frame, so it's cheap
+    /// unless something needs doing.
     pub(crate) fn poll(&mut self) {
         #[cfg(target_os = "ios")]
         self.poll_session();
@@ -701,7 +715,10 @@ impl Audio {
             self.close_stream();
             self.policy.lost(now);
         }
-        if self.sink.is_none() && self.policy.wants_open(now) {
+        if self.sink.is_none()
+            && self.engine.wanted.load(Ordering::Relaxed)
+            && self.policy.wants_open(now)
+        {
             self.open_stream(now);
         }
     }
@@ -744,9 +761,10 @@ impl Audio {
 
     /// Whether sound can currently reach an output device. Stays `true` while the
     /// app is in the background, and turns `false` if the device goes away, until
-    /// it or another one is found.
+    /// it or another one is found. The device is only opened once the game has a
+    /// sound, and until then this is `true`, as nothing has failed.
     pub fn is_available(&self) -> bool {
-        self.policy.available
+        self.policy.available || !self.engine.tried.load(Ordering::Relaxed)
     }
 
     /// Chooses how the game's sound gets along with other apps on iOS. The default
@@ -901,6 +919,7 @@ mod tests {
     #[test]
     fn without_a_device_only_looping_sounds_wait_for_one() {
         let one_shot = source(vec![0.1], 1);
+        one_shot.engine.tried.store(true, Ordering::Relaxed);
         one_shot.play();
         assert!(!one_shot.is_playing(), "as it always was without a device");
 
@@ -911,6 +930,31 @@ mod tests {
         let (mixer, mut out) = stream();
         looping.engine.attach(mixer);
         assert_eq!(take(&mut out, 3), vec![0.1, 0.2, 0.1]);
+    }
+
+    #[test]
+    fn a_sound_played_before_the_first_stream_waits_for_it() {
+        let s = source(vec![0.1, 0.2], 1);
+        s.play();
+        assert!(s.is_playing(), "the stream opens on the next poll");
+        let (mixer, mut out) = stream();
+        s.engine.attach(mixer);
+        assert_eq!(take(&mut out, 2), vec![0.1, 0.2]);
+    }
+
+    /// Opens the real device if there is one, so the assertions are about
+    /// whether one was asked for, which holds either way.
+    #[test]
+    fn no_stream_until_the_game_has_a_sound() {
+        let mut audio = Audio::new();
+        audio.poll();
+        assert!(!audio.engine.tried.load(Ordering::Relaxed));
+        assert!(audio.sink.is_none());
+        assert!(audio.is_available(), "nothing has failed");
+        let _beep = audio.new_source_from_data(SoundData::from_samples(10, 1, vec![0.0]));
+        audio.poll();
+        assert!(audio.engine.tried.load(Ordering::Relaxed));
+        assert_eq!(audio.sink.is_some(), audio.is_available());
     }
 
     #[test]
@@ -1004,11 +1048,12 @@ mod tests {
     #[test]
     fn a_real_stream_survives_closing_and_failing() {
         let mut audio = Audio::new();
+        let silence = SoundData::from_samples(44_100, 1, vec![0.0; 44_100 * 60]);
+        let source = audio.new_source_from_data(silence);
+        audio.poll();
         if !audio.is_available() {
             return;
         }
-        let silence = SoundData::from_samples(44_100, 1, vec![0.0; 44_100 * 60]);
-        let source = audio.new_source_from_data(silence);
         source.play();
         let wait_for_progress = |audio: &mut Audio, source: &Source| {
             let before = source.tell();
