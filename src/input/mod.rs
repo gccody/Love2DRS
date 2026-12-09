@@ -9,6 +9,8 @@ pub mod keyboard;
 pub mod mouse;
 #[cfg(feature = "gamepad")]
 mod sony;
+#[cfg(all(target_os = "linux", feature = "gamepad"))]
+mod linux_pads;
 #[cfg(all(windows, feature = "gamepad"))]
 mod windows_pads;
 pub mod touch;

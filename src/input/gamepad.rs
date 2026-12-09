@@ -13,7 +13,9 @@
 //!
 //! On Windows gilrs only runs while a controller that needs it is plugged in
 //! (see `windows_pads.rs`): it polls on a thread of its own, which is a lot of
-//! waking up for a game nobody is holding a controller for.
+//! waking up for a game nobody is holding a controller for. On Linux it starts
+//! once one is plugged in (see `linux_pads.rs`), as its rumble thread wakes up 20
+//! times a second.
 
 #[cfg(feature = "gamepad")]
 use std::time::{Duration, Instant};
@@ -422,6 +424,9 @@ pub struct Gamepads {
     /// What's plugged in, which decides whether gilrs runs.
     #[cfg(all(feature = "gamepad", windows))]
     watch: super::windows_pads::Watch,
+    /// Looks for a controller until gilrs is running.
+    #[cfg(all(feature = "gamepad", target_os = "linux"))]
+    linux_watch: Option<super::linux_pads::Watch>,
     #[cfg(all(feature = "gamepad", target_os = "android"))]
     next_android_scan: Option<Instant>,
 }
@@ -442,6 +447,8 @@ impl Gamepads {
             next_scan: None,
             #[cfg(all(feature = "gamepad", windows))]
             watch: super::windows_pads::Watch::new(),
+            #[cfg(all(feature = "gamepad", target_os = "linux"))]
+            linux_watch: Some(super::linux_pads::Watch::new()),
             #[cfg(all(feature = "gamepad", target_os = "android"))]
             next_android_scan: None,
         };
@@ -451,9 +458,12 @@ impl Gamepads {
         // one is plugged in.
         #[cfg(all(feature = "gamepad", windows))]
         pads.follow_devices(Instant::now());
+        // Linux: gilrs starts once a controller is plugged in.
+        #[cfg(all(feature = "gamepad", target_os = "linux"))]
+        pads.wait_for_a_controller(Instant::now());
         #[cfg(all(
             feature = "gamepad",
-            not(any(windows, target_os = "android", target_os = "ios"))
+            not(any(windows, target_os = "linux", target_os = "android", target_os = "ios"))
         ))]
         {
             pads.start_gilrs();
@@ -504,6 +514,19 @@ impl Gamepads {
             self.events.push(GamepadEvent::Removed(pad.id));
         }
         self.gilrs = None;
+    }
+
+    /// Starts gilrs once a controller is plugged in, looking twice a second until
+    /// then. gilrs follows controllers itself from then on.
+    #[cfg(all(feature = "gamepad", target_os = "linux"))]
+    fn wait_for_a_controller(&mut self, now: Instant) {
+        let Some(watch) = &mut self.linux_watch else {
+            return;
+        };
+        if watch.wants_gilrs(now) {
+            self.linux_watch = None;
+            self.start_gilrs();
+        }
     }
 
     /// Looks at what's plugged in twice a second: opens new PlayStation pads,
@@ -721,6 +744,8 @@ impl Gamepads {
         {
             #[cfg(windows)]
             self.follow_devices(Instant::now());
+            #[cfg(target_os = "linux")]
+            self.wait_for_a_controller(Instant::now());
             self.poll_gilrs();
             self.poll_hid();
             self.reconcile_hid(Instant::now());
@@ -1138,6 +1163,13 @@ impl Gamepads {
         let Some(gp) = gilrs.connected_gamepad(gilrs_id) else {
             return;
         };
+        // Devices that udev takes for controllers but aren't, such as a keyboard
+        // with a "System Control" device, are left out.
+        #[cfg(target_os = "linux")]
+        if !super::linux_pads::looks_like_a_controller(gp.os_name(), gp.vendor_id(), gp.product_id()) {
+            log::info!("{} is not a game controller, so it's left out", gp.os_name());
+            return;
+        }
         if let (Some(vid), Some(pid)) = (gp.vendor_id(), gp.product_id())
             && sony::is_supported(vid, pid)
             && self.sony.available()
@@ -1236,6 +1268,9 @@ mod tests {
             next_scan: None,
             #[cfg(all(feature = "gamepad", windows))]
             watch: super::super::windows_pads::Watch::new(),
+            // Tests never look for real controllers.
+            #[cfg(all(feature = "gamepad", target_os = "linux"))]
+            linux_watch: None,
             #[cfg(all(feature = "gamepad", target_os = "android"))]
             next_android_scan: None,
         }
