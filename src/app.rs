@@ -502,6 +502,13 @@ fn until_the_redraw(_now: Instant) -> ControlFlow {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const REDRAW_PATIENCE: Duration = Duration::from_millis(100);
 
+/// A display's refresh rate from what the OS reports, in mHz. Virtual and headless
+/// outputs on Linux report 0 (a Wayland `wl_output` mode may, and so may an X11
+/// mode with no pixel clock), which isn't a rate: dividing by it panicked.
+fn refresh_rate(millihertz: u32) -> Option<f32> {
+    (millihertz >= 1000).then(|| millihertz as f32 / 1000.0)
+}
+
 /// Holds the loop to the display's rate when presenting doesn't.
 ///
 /// Presenting with vsync is what paces the loop, and sometimes nothing waits: a
@@ -1067,7 +1074,7 @@ where
         if self.refresh_checked.is_none_or(|at| now - at >= REFRESH_CHECK_TIME) {
             self.refresh_checked = Some(now);
             let monitor = ctx.window.inner.current_monitor();
-            self.refresh = monitor.and_then(|m| m.refresh_rate_millihertz()).map(|mhz| mhz as f32 / 1000.0);
+            self.refresh = monitor.and_then(|m| m.refresh_rate_millihertz()).and_then(refresh_rate);
         }
         // An iOS display shows a frame each time it refreshes, unless a cap sets a
         // slower pace. Input needs no frame of its own: the next is a refresh away.
@@ -1190,6 +1197,16 @@ mod tests {
         run_frames(&mut guard, 100, Duration::from_millis(3), None);
         assert!(guard.holding_until.is_none());
         let took = run_frames(&mut guard, 2500, Duration::from_micros(400), None);
+        assert!(2500.0 / took.as_secs_f32() < 300.0);
+    }
+
+    #[test]
+    fn a_display_that_reports_no_rate_has_an_unknown_one() {
+        assert_eq!(refresh_rate(0), None);
+        assert_eq!(refresh_rate(59_940), Some(59.94));
+        // What the loop does with it: no panic, and held to UNKNOWN_REFRESH.
+        let mut guard = RunawayGuard::default();
+        let took = run_frames(&mut guard, 2500, Duration::from_micros(400), refresh_rate(0));
         assert!(2500.0 / took.as_secs_f32() < 300.0);
     }
 
