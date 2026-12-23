@@ -8,7 +8,7 @@ use winit::keyboard::{NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, WindowAttributes, WindowId};
 
 use crate::framelog::{self, FrameLog, Phase};
-use crate::graphics::Graphics;
+use crate::graphics::{Graphics, Shown};
 use crate::input::gamepad::GamepadEvent;
 use crate::input::touch::{MouseAction, MouseFinger};
 use crate::input::{
@@ -210,6 +210,14 @@ where
         pad_used: None,
         occluded: false,
         redraw_asked: false,
+        redraw_due: false,
+        sleeping_till_due: false,
+        idle_wakeups: 0,
+        repaint: true,
+        minimized: false,
+        minimized_checked: None,
+        last_shown: Instant::now(),
+        still: StillPacer::default(),
         last_draw: Instant::now(),
         draw_next: false,
         refresh: None,
@@ -239,6 +247,29 @@ fn exit_app(event_loop: &ActiveEventLoop) {
         std::process::exit(0);
     }
     event_loop.exit();
+}
+
+/// Whether an event is the player doing something, and not something about the window
+/// that could have cost it what it showed.
+fn is_input(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::KeyboardInput { .. }
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::Ime(_)
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorEntered { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::PinchGesture { .. }
+            | WindowEvent::PanGesture { .. }
+            | WindowEvent::DoubleTapGesture { .. }
+            | WindowEvent::RotationGesture { .. }
+            | WindowEvent::TouchpadPressure { .. }
+            | WindowEvent::AxisMotion { .. }
+    )
 }
 
 /// Updates the keyboard state and calls the game's key callbacks.
@@ -301,6 +332,10 @@ fn poll_gamepads<G: Game>(ctx: &mut Context, game: &mut G) -> PadNews {
     if ctx.gamepad.events.is_empty() {
         ctx.gamepad.events = events;
     }
+    #[cfg(feature = "audio")]
+    if news == PadNews::Used {
+        ctx.audio.player_active();
+    }
     news
 }
 
@@ -344,6 +379,23 @@ struct App<G, F> {
     /// The loop was asked for the next frame, so its next wakeup is that and not
     /// something the OS sent.
     redraw_asked: bool,
+    /// winit was asked for a redraw and hasn't delivered it. One that comes without
+    /// being asked for is the OS wanting the window painted.
+    redraw_due: bool,
+    /// The loop is asleep until a frame is due.
+    sleeping_till_due: bool,
+    /// How many times in a row the OS ended the loop's sleep and had nothing for it.
+    idle_wakeups: u32,
+    /// The window may have lost what it showed, so the next frame goes to it even if
+    /// it's the same as the last.
+    repaint: bool,
+    /// Whether the window is minimized, and when that was found out.
+    minimized: bool,
+    minimized_checked: Option<Instant>,
+    /// When a frame last went to the window.
+    last_shown: Instant,
+    /// Paces the loop while frames are left out for being the same as the last.
+    still: StillPacer,
     /// When `Game::draw` last ran.
     last_draw: Instant,
     /// Something happened to the window, so the next frame is drawn even if the
@@ -407,13 +459,31 @@ impl PauseDetector {
     }
 }
 
+/// The loop may be woken this often in a row for nothing before it's taken to be stuck.
+///
+/// Under Wine, and so Proton, Windows' event queue can go on saying that there's
+/// something in it when there isn't. Sleeping until the next frame then ends at once,
+/// 30,000 times a second, and a game with nothing to do kept half a core busy.
+const IDLE_WAKEUPS: u32 = 3;
+/// How long to sleep without listening to the OS then. Input waits for as long.
+const NAP_TIME: Duration = Duration::from_millis(1);
+
 /// Frame interval while the window is minimized or can't be seen (30 fps).
 const HIDDEN_FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// How often a window that can't be seen is drawn anyway, to find out when it can
 /// be seen again even if the OS never says so.
 const HIDDEN_DRAW_TIME: Duration = Duration::from_millis(250);
+/// How often to ask whether the window is minimized, unless something happened to it.
+/// On X11 the answer takes two trips to the X server, which used to happen twice a
+/// frame and was a third of what an idle loop did.
+const MINIMIZED_CHECK_TIME: Duration = Duration::from_millis(100);
+/// A window that shows the same thing for longer is given a frame anyway. It's how
+/// one that can't be seen any more is noticed, and it puts right a window that lost
+/// its contents without the OS saying so.
+const STILL_SHOW_TIME: Duration = Duration::from_secs(1);
 /// How often to ask which display the window is on and how fast it is.
 const REFRESH_CHECK_TIME: Duration = Duration::from_secs(2);
+const REFRESH_RETRY_TIME: Duration = Duration::from_millis(250);
 /// The frame rate to hold a loop to when it runs away and the display's rate
 /// isn't known.
 const UNKNOWN_REFRESH: f32 = 250.0;
@@ -502,11 +572,25 @@ fn until_the_redraw(_now: Instant) -> ControlFlow {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const REDRAW_PATIENCE: Duration = Duration::from_millis(100);
 
+/// Sleeps until `at`, when a frame is due.
+///
+/// Android's event loop drops the fraction of a millisecond from how long it sleeps. It
+/// woke early, found nothing due yet and went around at full speed until there was: up to
+/// a millisecond of every frame, some 80 times over. A millisecond more makes it wake
+/// just after instead, once. What paces frames counts from when each was due, so
+/// waking late doesn't add up.
+fn sleep_until(at: Instant) -> ControlFlow {
+    const DROPPED: Duration = Duration::from_millis(if cfg!(target_os = "android") { 1 } else { 0 });
+    ControlFlow::WaitUntil(at + DROPPED)
+}
+
 /// A display's refresh rate from what the OS reports, in mHz. Virtual and headless
 /// outputs on Linux report 0 (a Wayland `wl_output` mode may, and so may an X11
-/// mode with no pixel clock), which isn't a rate: dividing by it panicked.
+/// mode with no pixel clock), which isn't a rate: dividing by it panicked. On Windows
+/// 1 Hz stands for whatever the display's default is.
+#[cfg(any(not(target_os = "android"), test))]
 fn refresh_rate(millihertz: u32) -> Option<f32> {
-    (millihertz >= 1000).then(|| millihertz as f32 / 1000.0)
+    (millihertz >= 10_000).then(|| millihertz as f32 / 1000.0)
 }
 
 /// Holds the loop to the display's rate when presenting doesn't.
@@ -557,11 +641,79 @@ impl RunawayGuard {
     }
 }
 
+/// Paces the loop when presenting can't, because there's nothing to present.
+///
+/// A frame that's the same as the one in the window isn't drawn (see
+/// `Graphics::end_frame`), so nothing waits for the display either. The game should
+/// notice none of that: `update` runs at the display's rate all the same, only by a
+/// timer. (Except on iOS, where a display link paces the loop either way.)
+///
+/// The timer stays on for a while after the picture starts moving again. Without
+/// it the first frames would rush to fill the swapchain's queue, and the motion would
+/// start with a stutter. Running it slightly fast fills the queue over a second or
+/// so, unnoticed, and from then on presenting takes longer than the timer.
+#[derive(Default)]
+struct StillPacer {
+    /// When the next frame is due.
+    next: Option<Instant>,
+    /// How many more frames to pace.
+    left: u32,
+}
+
+/// Enough to fill the queue: at [`FILLING_PACE`] that takes 33 frames for each one queued.
+const PACED_FRAMES: u32 = 120;
+/// What part of a refresh to give a frame that was drawn.
+const FILLING_PACE: f32 = 0.97;
+
+impl StillPacer {
+    /// A frame that began at `began` is done, on a display that takes `refresh` for one.
+    fn frame(&mut self, began: Instant, shown: Shown, refresh: Duration) {
+        let pace = match shown {
+            Shown::Unchanged => {
+                self.left = PACED_FRAMES;
+                refresh
+            }
+            Shown::Drawn => {
+                self.left = self.left.saturating_sub(1);
+                refresh.mul_f32(FILLING_PACE)
+            }
+        };
+        // Sleeps end a little late, on macOS by several milliseconds. Timed from when it
+        // was due and not from when it began, the next frame makes up for that.
+        let on_time = self.next.filter(|&due| began >= due && began - due < refresh);
+        self.next = (self.left > 0).then(|| on_time.unwrap_or(began) + pace);
+    }
+
+    /// When the next frame may start, or `None` for at once.
+    fn due(&self, now: Instant) -> Option<Instant> {
+        self.next.filter(|&due| now < due)
+    }
+}
+
 impl<G, F> App<G, F>
 where
     G: Game,
     F: FnOnce(&mut Context) -> Result<G>,
 {
+    /// The player did something.
+    fn player_active(&mut self) {
+        #[cfg(feature = "audio")]
+        if let Some((ctx, _)) = &mut self.state {
+            ctx.audio.player_active();
+        }
+    }
+
+    /// Whether the window is minimized, or was a moment ago.
+    fn check_minimized(&mut self, now: Instant) -> bool {
+        if let Some((ctx, _)) = &self.state
+            && self.minimized_checked.is_none_or(|at| now - at >= MINIMIZED_CHECK_TIME)
+        {
+            self.minimized_checked = Some(now);
+            self.minimized = ctx.window.is_minimized();
+        }
+        self.minimized
+    }
+
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let conf = &self.conf;
         let mut attrs = WindowAttributes::default()
@@ -619,10 +771,11 @@ where
         if self.suspended {
             return;
         }
+        self.last_frame = Instant::now();
+        let minimized = self.check_minimized(self.last_frame);
         let Some((ctx, game)) = &mut self.state else {
             return;
         };
-        self.last_frame = Instant::now();
         ctx.timer.frame_started(self.last_frame);
         #[cfg(target_os = "android")]
         if self.android_pause.frame_drawn() {
@@ -643,7 +796,7 @@ where
         // A window nobody can see isn't drawn, as in LÖVE. It is after anything
         // happens to it, and a few times a second regardless, which is how a
         // window the OS never reported as back gets noticed.
-        let hidden = ctx.window.is_minimized() || ctx.graphics.surface_hidden();
+        let hidden = minimized || ctx.graphics.surface_hidden();
         let draw = !hidden
             || std::mem::take(&mut self.draw_next)
             || self.last_frame - self.last_draw >= HIDDEN_DRAW_TIME
@@ -658,12 +811,25 @@ where
         {
             ctx.graphics.capture_screenshot(path.clone());
         }
-        ctx.graphics.end_frame(draw);
+        // Leaving a frame out needs a known refresh rate, to pace the loop by.
+        let may_skip = !hidden
+            && !self.occluded
+            && self.refresh.is_some()
+            && self.autoshot.path.is_none()
+            && !std::mem::take(&mut self.repaint)
+            && self.last_frame - self.last_shown < STILL_SHOW_TIME;
+        let shown = ctx.graphics.end_frame(draw, may_skip);
+        if draw && shown == Shown::Drawn {
+            self.last_shown = self.last_frame;
+        }
+        if let Some(refresh) = self.refresh {
+            self.still.frame(self.last_frame, shown, Duration::from_secs_f32(1.0 / refresh));
+        }
         if draw && !ctx.graphics.surface_hidden() {
             // It reached the screen, whatever the OS said last.
             self.occluded = false;
         }
-        self.log.frame(ctx.graphics.stats());
+        self.log.frame(ctx.graphics.stats(), shown == Shown::Unchanged);
         if ctx.graphics.take_out_of_memory() {
             game.low_memory(ctx);
         }
@@ -725,6 +891,7 @@ where
         reader.drain(crate::platform::android_app(), |event| {
             self.wake = true;
             self.draw_next = true;
+            self.player_active();
             let Some((ctx, game)) = &mut self.state else {
                 return;
             };
@@ -855,7 +1022,9 @@ where
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         let for_a_frame = std::mem::take(&mut self.redraw_asked);
-        self.log.woke(!for_a_frame && matches!(cause, winit::event::StartCause::WaitCancelled { .. }));
+        let by_the_os = !for_a_frame && matches!(cause, winit::event::StartCause::WaitCancelled { .. });
+        self.log.woke(by_the_os);
+        self.idle_wakeups = if by_the_os { self.idle_wakeups + 1 } else { 0 };
         #[cfg(target_os = "android")]
         {
             let began = framelog::now();
@@ -891,6 +1060,7 @@ where
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let began = framelog::now();
+        self.idle_wakeups = 0;
         self.handle_window_event(event_loop, event);
         self.log.done(began);
     }
@@ -910,6 +1080,13 @@ where
         }
         self.log.done(began);
         self.log.sleeping();
+        // Where the loop can't sleep, the thread does.
+        if self.idle_wakeups > IDLE_WAKEUPS
+            && !self.redraw_asked
+            && let ControlFlow::WaitUntil(at) = event_loop.control_flow()
+        {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()).min(NAP_TIME));
+        }
     }
 }
 
@@ -920,6 +1097,7 @@ where
 {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         if matches!(event, WindowEvent::RedrawRequested) {
+            self.repaint |= !std::mem::take(&mut self.redraw_due);
             self.frame(event_loop);
             // The loop never asks UIKit for a redraw, so this is one of its own: the
             // view has just appeared or changed size. That can be after the loop has
@@ -927,6 +1105,12 @@ where
             #[cfg(target_os = "ios")]
             event_loop.set_control_flow(ControlFlow::Poll);
             return;
+        }
+        if is_input(&event) {
+            self.player_active();
+        } else {
+            self.repaint = true;
+            self.minimized_checked = None;
         }
         // Input, or the window changing: show what it did right away.
         self.wake = true;
@@ -1040,6 +1224,7 @@ where
 
     /// Decides when the loop runs next: at once, or after a sleep.
     fn plan_next_frame(&mut self, event_loop: &ActiveEventLoop) -> Next {
+        let minimized = self.check_minimized(Instant::now());
         let Some((ctx, game)) = &mut self.state else {
             return Next::Wait;
         };
@@ -1062,19 +1247,26 @@ where
         // vsync no longer paces the loop. Keep the game running, but at a capped
         // rate. A screenshot run counts frames, so it's left to run.
         let now = Instant::now();
-        let hidden = ctx.window.is_minimized() || self.occluded || ctx.graphics.surface_hidden();
+        let hidden = minimized || self.occluded || ctx.graphics.surface_hidden();
         if hidden && self.autoshot.path.is_none() {
             self.pacer.pause();
             let next = self.last_frame + HIDDEN_FRAME_TIME;
             if now < next {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                event_loop.set_control_flow(sleep_until(next));
                 return Next::Wait;
             }
         }
-        if self.refresh_checked.is_none_or(|at| now - at >= REFRESH_CHECK_TIME) {
+        // A new window may not be on any display yet, so then ask again soon.
+        let check_after = if self.refresh.is_some() { REFRESH_CHECK_TIME } else { REFRESH_RETRY_TIME };
+        if self.refresh_checked.is_none_or(|at| now - at >= check_after) {
             self.refresh_checked = Some(now);
-            let monitor = ctx.window.inner.current_monitor();
-            self.refresh = monitor.and_then(|m| m.refresh_rate_millihertz()).and_then(refresh_rate);
+            #[cfg(target_os = "android")]
+            let refresh = crate::platform::display_refresh_rate();
+            #[cfg(not(target_os = "android"))]
+            let refresh = (ctx.window.inner.current_monitor())
+                .and_then(|monitor| monitor.refresh_rate_millihertz())
+                .and_then(refresh_rate);
+            self.refresh = refresh;
         }
         // An iOS display shows a frame each time it refreshes, unless a cap sets a
         // slower pace. Input needs no frame of its own: the next is a refresh away.
@@ -1093,6 +1285,15 @@ where
             // back, or the display has stopped saying when it refreshes.
             return Next::Draw;
         }
+        // The last frame didn't wait for the display, so this one has to. Input waits
+        // with it, a refresh at most, or a mouse could run a thousand frames a second.
+        if (self.wake || ctx.timer.next_frame(self.last_frame, now).is_none())
+            && let Some(due) = self.still.due(now)
+        {
+            self.sleeping_till_due = true;
+            event_loop.set_control_flow(sleep_until(due));
+            return Next::Wait;
+        }
         // Under a frame cap, sleep until the next frame is due, unless input came in.
         if !std::mem::take(&mut self.wake)
             && let Some(due) = ctx.timer.next_frame(self.last_frame, now)
@@ -1110,7 +1311,8 @@ where
                     (true, false) => due.min(now + IDLE_PAD_POLL_TIME),
                     (false, _) => due,
                 };
-                event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
+                self.sleeping_till_due = true;
+                event_loop.set_control_flow(sleep_until(wake_at));
                 return Next::Wait;
             }
         }
@@ -1118,7 +1320,8 @@ where
             && self.autoshot.path.is_none()
             && let Some(due) = self.runaway.next_frame(self.last_frame, now, self.refresh)
         {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+            self.sleeping_till_due = true;
+            event_loop.set_control_flow(sleep_until(due));
             return Next::Wait;
         }
         #[cfg(target_os = "android")]
@@ -1133,8 +1336,16 @@ where
         return Next::Draw;
         #[cfg(not(target_os = "ios"))]
         {
+            // The frame was waiting for a timer, and that has gone off. Asking winit for
+            // a redraw would only wake the loop a second time for the same frame. But
+            // Android is always asked, as that's how a paused app is noticed.
+            let timed = std::mem::take(&mut self.sleeping_till_due);
+            if timed && !cfg!(target_os = "android") {
+                return Next::Draw;
+            }
             event_loop.set_control_flow(until_the_redraw(now));
             ctx.window.inner.request_redraw();
+            self.redraw_due = true;
             self.redraw_asked = true;
             Next::Wait
         }
@@ -1146,8 +1357,8 @@ where
 enum Next {
     /// Goes back to sleep. The frame comes later, or winit was asked for it.
     Wait,
-    /// Draws it now, itself. Only on iOS, where there's no redraw to ask for.
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    /// Draws it now, itself: a timer said when, or it's iOS, where there's no redraw
+    /// to ask for.
     Draw,
 }
 
@@ -1200,9 +1411,64 @@ mod tests {
         assert!(2500.0 / took.as_secs_f32() < 300.0);
     }
 
+    const REFRESH: Duration = Duration::from_micros(16_667);
+
+    /// Runs a frame at each instant the pacer allows, `late` after it was due.
+    /// Returns when each began. Frames take no time, as nothing waits for a display.
+    fn paced(pacer: &mut StillPacer, frames: &[Shown], late: Duration) -> Vec<Duration> {
+        let start = Instant::now();
+        let mut now = start;
+        let mut began = Vec::new();
+        for &shown in frames {
+            now = pacer.due(now).map_or(now, |due| due + late);
+            began.push(now - start);
+            pacer.frame(now, shown, REFRESH);
+        }
+        began
+    }
+
+    #[test]
+    fn frames_that_are_left_out_still_run_at_the_displays_rate() {
+        let late = Duration::from_micros(700);
+        let began = paced(&mut StillPacer::default(), &[Shown::Unchanged; 61], late);
+        let took = began[60].as_secs_f32();
+        assert!((took - 1.0).abs() < 0.002, "60 frames took {took} s");
+    }
+
+    #[test]
+    fn a_picture_that_changes_every_other_frame_keeps_an_even_pace() {
+        let frames: Vec<Shown> =
+            (0..60).map(|i| if i % 2 == 0 { Shown::Drawn } else { Shown::Unchanged }).collect();
+        let began = paced(&mut StillPacer::default(), &frames, Duration::ZERO);
+        // The first is before the pacer had anything to go by.
+        for pair in began[1..].windows(2) {
+            let step = (pair[1] - pair[0]).as_secs_f32() / REFRESH.as_secs_f32();
+            assert!((0.96..1.01).contains(&step), "a step of {step} refreshes");
+        }
+    }
+
+    #[test]
+    fn motion_is_paced_by_the_display_again_after_a_while() {
+        let mut pacer = StillPacer::default();
+        paced(&mut pacer, &[Shown::Unchanged; 3], Duration::ZERO);
+        let began = paced(&mut pacer, &[Shown::Drawn; 40], Duration::ZERO);
+        let step = (began[39] - began[1]).as_secs_f32() / 38.0 / REFRESH.as_secs_f32();
+        assert!((step - 0.97).abs() < 0.001, "fills the queue slowly, at {step}");
+        paced(&mut pacer, &[Shown::Drawn; PACED_FRAMES as usize], Duration::ZERO);
+        assert_eq!(pacer.next, None);
+    }
+
+    #[test]
+    fn a_game_that_always_moves_is_never_paced() {
+        let mut pacer = StillPacer::default();
+        paced(&mut pacer, &[Shown::Drawn; 10], Duration::ZERO);
+        assert_eq!(pacer.next, None);
+    }
+
     #[test]
     fn a_display_that_reports_no_rate_has_an_unknown_one() {
         assert_eq!(refresh_rate(0), None);
+        assert_eq!(refresh_rate(1000), None);
         assert_eq!(refresh_rate(59_940), Some(59.94));
         // What the loop does with it: no panic, and held to UNKNOWN_REFRESH.
         let mut guard = RunawayGuard::default();

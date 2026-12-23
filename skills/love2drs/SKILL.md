@@ -28,8 +28,10 @@ If the project pins a different version, the source of truth is the crate itself
 love2drs = { git = "https://github.com/gccody/Love2DRS" }
 
 # Strongly recommended: without this, debug builds of wgpu/image/audio are very slow.
+# Their debug info would be more than half of `target`; backtraces keep the game's own lines.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 ```
 
 Requires Rust 1.88+ (edition 2024 is fine). Cargo features (all default): `audio` (rodio:
@@ -93,7 +95,10 @@ the load closure. To return your own errors use `Error::custom(msg)`.
 3. Per-frame input edges are cleared: `was_pressed`, `was_released`, `mouse.delta()`, `mouse.wheel()`,
    touch deltas, `ctx.touch.released()` and `ctx.touch.cancelled()`.
 4. The screen is cleared to the background color, the transform is reset, and `draw(ctx)` runs.
-5. The frame is submitted and presented (vsync on by default). While the window is minimized
+5. The frame is submitted and presented (vsync on by default). If it's the same as the one in the
+   window it isn't, which saves battery: `update` and `draw` keep running at the display's rate, and
+   the next frame that differs is shown at once (`Conf::skip_unchanged(false)` turns this off). So
+   don't draw needless tiny motion on screens that should rest. While the window is minimized
    the loop keeps running, capped at 30 fps (`ctx.window.is_minimized()` to pause).
 
 **`Context`** has public fields: `ctx.graphics`, `ctx.keyboard`, `ctx.mouse`, `ctx.gamepad`,
@@ -261,7 +266,7 @@ When a game should run on phones:
   needs a GPU and a display session.
 - Inside game code, `ctx.graphics.capture_screenshot("shot.png")` saves the current frame.
 - **Where the time goes**: run with `LOVE2DRS_FRAME_LOG=1` for a line a second on stderr with the
-  frames drawn, loop wakeups, how busy the main thread was, milliseconds per part of a frame,
+  frames run (and how many were unchanged and so not drawn), loop wakeups, how busy the main thread was, milliseconds per part of a frame,
   render passes and draw calls, and the GPU's time per pass. Use it to check a performance or
   battery change instead of guessing.
 - `ctx.graphics.stats()` reports draw calls, passes, vertices and triangles for the previous frame.

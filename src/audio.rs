@@ -12,7 +12,8 @@
 //!
 //! An open stream costs even when it plays nothing: its thread mixes silence
 //! around a hundred times a second, and the system's sound server and the sound
-//! card stay awake for it. So a game that never makes a sound never opens one.
+//! card stay awake for it. So a game that never makes a sound never opens one, and
+//! the stream sleeps while the game is silent and the player isn't doing anything.
 
 // `as f32` casts on samples are deliberate: rodio's `64bit` feature (which any
 // crate in the dependency graph may enable) makes `rodio::Sample` an `f64`.
@@ -28,6 +29,9 @@ use std::time::{Duration, Instant};
 use rodio::Source as _;
 
 use crate::{Error, Result};
+
+#[path = "audio_stream.rs"]
+mod stream;
 
 /// Decoded, interleaved `f32` samples. Cheap to clone.
 #[derive(Clone)]
@@ -269,6 +273,7 @@ impl Source {
         let c = &self.controls;
         if c.playing.load(Ordering::Relaxed) {
             c.paused.store(false, Ordering::Relaxed);
+            self.engine.wake();
             return;
         }
         if !self.engine.can_start(c.looping.load(Ordering::Relaxed)) {
@@ -417,6 +422,11 @@ impl Playing {
     fn is_playing(&self) -> bool {
         self.controls.playing.load(Ordering::Relaxed)
     }
+
+    /// Whether it's playing and not paused.
+    fn is_heard(&self) -> bool {
+        self.is_playing() && !self.controls.paused.load(Ordering::Relaxed)
+    }
 }
 
 /// What sources share: the current stream's mixer, and what's playing so it can
@@ -426,6 +436,10 @@ impl Playing {
 struct Engine {
     mixer: Mutex<Option<rodio::mixer::Mixer>>,
     playing: Mutex<Vec<Playing>>,
+    /// Puts the current stream to sleep and wakes it.
+    power: Mutex<Option<Arc<stream::Power>>>,
+    /// A sound started since the last time anyone looked.
+    disturbed: AtomicBool,
     /// The stream is closed on purpose and will be back.
     held: AtomicBool,
     /// The game has made a sound, so it needs a stream.
@@ -458,6 +472,29 @@ impl Engine {
         let mut playing = lock(&self.playing);
         playing.retain(|p| p.is_playing() && !Arc::ptr_eq(&p.controls, &sound.controls));
         playing.push(sound);
+        drop(playing);
+        self.wake();
+    }
+
+    /// A sound is about to be heard, so the stream has to run.
+    fn wake(&self) {
+        self.disturbed.store(true, Ordering::Relaxed);
+        if let Some(power) = &*lock(&self.power) {
+            power.set(true);
+        }
+    }
+
+    /// Puts the stream to sleep, unless a sound has just started.
+    fn sleep(&self) {
+        if let Some(power) = &*lock(&self.power)
+            && self.is_silent()
+        {
+            power.set(false);
+        }
+    }
+
+    fn is_silent(&self) -> bool {
+        !lock(&self.playing).iter().any(Playing::is_heard)
     }
 
     /// Moves everything that's playing to a new stream's mixer.
@@ -472,6 +509,7 @@ impl Engine {
 
     fn detach(&self) {
         *lock(&self.mixer) = None;
+        *lock(&self.power) = None;
     }
 }
 
@@ -575,49 +613,39 @@ impl StreamPolicy {
     }
 }
 
-/// Opens a stream to the default device, or if `search_all` is set, whichever
-/// device works. `failed` is set if the stream stops working later.
-fn open_sink(
-    failed: &Arc<AtomicBool>,
-    search_all: bool,
-) -> std::result::Result<rodio::MixerDeviceSink, rodio::DeviceSinkError> {
-    use rodio::DeviceSinkBuilder;
-    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+/// How long nothing has to happen before the stream goes to sleep.
+const SLEEP_AFTER: Duration = Duration::from_secs(10);
+/// How often to look for whether something plays.
+const QUIET_CHECK_TIME: Duration = Duration::from_millis(500);
 
-    let failed = failed.clone();
-    let on_error = move |error: rodio::cpal::StreamError| {
-        // A glitch, which doesn't stop the stream.
-        if !matches!(error, rodio::cpal::StreamError::BufferUnderrun) {
-            log::warn!("audio stream error: {error}");
-            failed.store(true, Ordering::Release);
+/// Decides when an open stream can sleep: once there's been no sound for a while, and
+/// nothing from the player either. Waking it takes a moment (a tenth of a second on a
+/// Mac), and what makes a sound after a long silence is mostly the player doing
+/// something. So that wakes it, ahead of the sound.
+#[derive(Default)]
+struct Quiet {
+    since: Option<Instant>,
+    checked: Option<Instant>,
+}
+
+impl Quiet {
+    /// Something happened, so the stream should be awake.
+    fn disturb(&mut self) {
+        *self = Quiet::default();
+    }
+
+    /// Whether it's been quiet for long enough. `silent` tells if nothing is playing.
+    fn can_sleep(&mut self, now: Instant, silent: impl FnOnce() -> bool) -> bool {
+        if self.checked.is_some_and(|at| now - at < QUIET_CHECK_TIME) {
+            return false;
         }
-    };
-    let default = DeviceSinkBuilder::from_default_device().and_then(|builder| {
-        builder
-            .with_error_callback(on_error.clone())
-            .open_sink_or_fallback()
-    });
-    default.or_else(|error| {
-        let others = rodio::cpal::default_host().output_devices();
-        match others {
-            Ok(mut devices) if search_all => devices
-                .find_map(|device| {
-                    let real = device
-                        .description()
-                        .is_ok_and(|d| d.driver().is_some_and(|driver| driver != "null"));
-                    real.then(|| DeviceSinkBuilder::from_device(device).ok())
-                        .flatten()
-                        .and_then(|builder| {
-                            builder
-                                .with_error_callback(on_error.clone())
-                                .open_sink_or_fallback()
-                                .ok()
-                        })
-                })
-                .ok_or(error),
-            _ => Err(error),
+        self.checked = Some(now);
+        if !silent() {
+            self.since = None;
+            return false;
         }
-    })
+        now - *self.since.get_or_insert(now) >= SLEEP_AFTER
+    }
 }
 
 /// How a game's sound gets along with other apps' on iOS, chosen with
@@ -655,7 +683,8 @@ mod session {
 /// sounds started without a device are dropped.
 pub struct Audio {
     engine: Arc<Engine>,
-    sink: Option<rodio::MixerDeviceSink>,
+    stream: Option<Arc<stream::Power>>,
+    quiet: Quiet,
     /// Set from the audio thread when the stream stops working.
     failed: Arc<AtomicBool>,
     policy: StreamPolicy,
@@ -667,7 +696,8 @@ impl Audio {
     pub(crate) fn new() -> Self {
         let audio = Audio {
             engine: Arc::default(),
-            sink: None,
+            stream: None,
+            quiet: Quiet::default(),
             failed: Arc::default(),
             policy: StreamPolicy::new(),
             session: AudioSession::default(),
@@ -681,12 +711,13 @@ impl Audio {
         self.engine.tried.store(true, Ordering::Relaxed);
         let first_try = self.policy.search_all_devices();
         session::set_active(true);
-        match open_sink(&self.failed, first_try) {
-            Ok(mut sink) => {
-                sink.log_on_drop(false);
+        match stream::open(&self.failed, first_try) {
+            Ok(stream) => {
                 self.failed.store(false, Ordering::Release);
-                self.engine.attach(sink.mixer().clone());
-                self.sink = Some(sink);
+                self.engine.attach(stream.mixer);
+                *lock(&self.engine.power) = Some(stream.power.clone());
+                self.stream = Some(stream.power);
+                self.quiet.disturb();
                 self.policy.opened(now);
             }
             Err(e) => {
@@ -700,7 +731,7 @@ impl Audio {
 
     fn close_stream(&mut self) {
         self.engine.detach();
-        self.sink = None;
+        self.stream = None;
     }
 
     /// Opens the stream once the game has a sound, and handles a failed stream or
@@ -710,16 +741,33 @@ impl Audio {
         #[cfg(target_os = "ios")]
         self.poll_session();
         let now = Instant::now();
-        if self.failed.swap(false, Ordering::Acquire) && self.sink.is_some() {
+        if self.failed.swap(false, Ordering::Acquire) && self.stream.is_some() {
             log::info!("the audio stream stopped working, so opening a new one");
             self.close_stream();
             self.policy.lost(now);
         }
-        if self.sink.is_none()
+        if self.engine.disturbed.swap(false, Ordering::Relaxed) {
+            self.quiet.disturb();
+        }
+        if let Some(stream) = &self.stream
+            && stream.is_on()
+            && self.quiet.can_sleep(now, || self.engine.is_silent())
+        {
+            self.engine.sleep();
+        }
+        if self.stream.is_none()
             && self.engine.wanted.load(Ordering::Relaxed)
             && self.policy.wants_open(now)
         {
             self.open_stream(now);
+        }
+    }
+
+    /// The player did something, which may well be about to make a sound.
+    pub(crate) fn player_active(&mut self) {
+        self.quiet.disturb();
+        if let Some(stream) = &self.stream {
+            stream.set(true);
         }
     }
 
@@ -949,12 +997,80 @@ mod tests {
         let mut audio = Audio::new();
         audio.poll();
         assert!(!audio.engine.tried.load(Ordering::Relaxed));
-        assert!(audio.sink.is_none());
+        assert!(audio.stream.is_none());
         assert!(audio.is_available(), "nothing has failed");
         let _beep = audio.new_source_from_data(SoundData::from_samples(10, 1, vec![0.0]));
         audio.poll();
         assert!(audio.engine.tried.load(Ordering::Relaxed));
-        assert_eq!(audio.sink.is_some(), audio.is_available());
+        assert_eq!(audio.stream.is_some(), audio.is_available());
+    }
+
+    #[test]
+    fn a_stream_sleeps_only_after_a_long_silence() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut quiet = Quiet::default();
+        assert!(!quiet.can_sleep(at(0), || true));
+        assert!(!quiet.can_sleep(at(9_000), || true));
+        // Something played in the meantime, so it starts over.
+        assert!(!quiet.can_sleep(at(9_600), || false));
+        assert!(!quiet.can_sleep(at(10_500), || true));
+        assert!(!quiet.can_sleep(at(20_000), || true));
+        assert!(quiet.can_sleep(at(20_600), || true));
+        quiet.disturb();
+        assert!(!quiet.can_sleep(at(20_700), || true));
+        assert!(!quiet.can_sleep(at(30_000), || true));
+        assert!(quiet.can_sleep(at(30_800), || true));
+    }
+
+    #[test]
+    fn paused_and_finished_sounds_are_silent() {
+        let s = source(vec![0.1, 0.2], 1);
+        assert!(s.engine.is_silent());
+        let (mixer, mut out) = stream();
+        s.engine.attach(mixer);
+        s.play();
+        assert!(!s.engine.is_silent());
+        s.pause();
+        assert!(s.engine.is_silent());
+        s.engine.disturbed.store(false, Ordering::Relaxed);
+        s.play();
+        assert!(!s.engine.is_silent());
+        assert!(s.engine.disturbed.load(Ordering::Relaxed), "resuming wakes the stream");
+        take(&mut out, 3);
+        assert!(s.engine.is_silent());
+    }
+
+    /// With a real device, if there is one.
+    #[test]
+    fn a_sleeping_stream_wakes_for_a_sound_or_the_player() {
+        let mut audio = Audio::new();
+        let sound = audio.new_source_from_data(SoundData::from_samples(44_100, 1, vec![0.0; 4_410]));
+        audio.poll();
+        let Some(stream) = audio.stream.clone() else {
+            return;
+        };
+        let finishes = |sound: &Source| {
+            let began = Instant::now();
+            while sound.is_playing() && began.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            !sound.is_playing()
+        };
+        for _ in 0..3 {
+            audio.engine.sleep();
+            assert!(!stream.is_on());
+            sound.play();
+            assert!(stream.is_on());
+            assert!(finishes(&sound));
+        }
+        audio.engine.sleep();
+        audio.player_active();
+        assert!(stream.is_on());
+        sound.play();
+        audio.engine.sleep();
+        assert!(stream.is_on(), "not while something plays");
+        assert!(finishes(&sound));
     }
 
     #[test]
@@ -1069,15 +1185,15 @@ mod tests {
         assert!(wait_for_progress(&mut audio, &source));
 
         audio.set_hold(Hold::Background, true);
-        assert!(audio.sink.is_none());
+        assert!(audio.stream.is_none());
         assert!(audio.is_available(), "it's only closed on purpose");
         let position = source.tell();
         std::thread::sleep(Duration::from_millis(100));
         audio.poll();
-        assert!(audio.sink.is_none(), "stays closed while held");
+        assert!(audio.stream.is_none(), "stays closed while held");
         assert_eq!(source.tell(), position, "no time passes in the background");
         audio.set_hold(Hold::Background, false);
-        assert!(audio.sink.is_some());
+        assert!(audio.stream.is_some());
         assert!(wait_for_progress(&mut audio, &source));
 
         // What the audio thread does when a device goes away.

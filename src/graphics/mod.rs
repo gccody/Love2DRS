@@ -36,7 +36,7 @@ use self::health::{GpuHealth, SurfaceRecovery, catch_errors};
 use self::image::Gpu;
 use self::renderer::{
     DrawCmd, FrameData, GeomKind, Geometry, Globals, Pass, QUAD_KIND, QuadInstance, Renderer,
-    ScreenTarget,
+    ScreenTarget, screen_needs_storage,
 };
 use crate::framelog::{self, Phase};
 use crate::math::Transform;
@@ -155,6 +155,9 @@ pub struct Graphics {
     can_screenshot: bool,
     msaa: u32,
     msaa_view: Option<wgpu::TextureView>,
+    /// The anti-aliased screen only exists while a pass runs, which on a phone's GPU
+    /// means it takes no memory. Until a frame draws to the screen in two passes.
+    msaa_transient: bool,
     scale_factor: f32,
     minimized: bool,
     /// The last frame had nowhere to go: the window is covered, on another
@@ -163,6 +166,12 @@ pub struct Graphics {
     renderer: Renderer,
     atlas: GlyphAtlas,
     frame: FrameData,
+    /// The frame that's in the window now, to tell when a new one is the same.
+    shown: FrameData,
+    /// The [`Gpu::writes`] that `shown` was drawn with, or `None` if what the window
+    /// has isn't `shown` or can't be relied on.
+    shown_writes: Option<u64>,
+    skip_unchanged: bool,
     white: Image,
     white_uv: [f32; 2],
     background: Color,
@@ -187,6 +196,40 @@ pub struct Graphics {
     screenshot: Option<PathBuf>,
     scratch: Vec<[f32; 2]>,
     scratch_pts: Vec<[f32; 2]>,
+    circles: Circles,
+}
+
+/// How a frame ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// It went to the window, or would have if the window could be seen.
+    Drawn,
+    /// It was the same as the one the window already shows, so the GPU was left alone.
+    Unchanged,
+}
+
+/// Points on the unit circle, kept for every number of segments that's been drawn.
+/// Working out the sines was most of what a circle cost.
+#[derive(Default)]
+struct Circles(Vec<Option<Arc<[[f32; 2]]>>>);
+
+impl Circles {
+    fn get(&mut self, segments: usize) -> Arc<[[f32; 2]]> {
+        if self.0.len() <= segments {
+            self.0.resize(segments + 1, None);
+        }
+        self.0[segments]
+            .get_or_insert_with(|| {
+                let step = std::f32::consts::TAU / segments as f32;
+                (0..segments)
+                    .map(|i| {
+                        let (s, c) = (i as f32 * step).sin_cos();
+                        [c, s]
+                    })
+                    .collect()
+            })
+            .clone()
+    }
 }
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -263,7 +306,7 @@ fn connect(
         .create_surface(window.clone())
         .map_err(|e| gfx_err(&e))?;
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: if conf.low_power {
+        power_preference: if conf.low_power || (!conf.high_performance && crate::platform::on_battery()) {
             wgpu::PowerPreference::LowPower
         } else {
             wgpu::PowerPreference::HighPerformance
@@ -303,9 +346,6 @@ fn connect(
         config.view_formats = vec![view_format];
     }
     let can_screenshot = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
-    if can_screenshot {
-        config.usage |= wgpu::TextureUsages::COPY_SRC;
-    }
     config.present_mode = present_mode(conf.vsync);
     config.desired_maximum_frame_latency = 2;
     let (_, error) = catch_errors(&device, || surface.configure(&device, &config));
@@ -395,12 +435,16 @@ impl Graphics {
             can_screenshot,
             msaa,
             msaa_view: None,
+            msaa_transient: true,
             scale_factor: window.scale_factor() as f32,
             minimized: size.width == 0 || size.height == 0,
             surface_hidden: false,
             renderer,
             atlas,
             frame: FrameData::default(),
+            shown: FrameData::default(),
+            shown_writes: None,
+            skip_unchanged: conf.skip_unchanged && !crate::platform::overlay_needs_frames(),
             white,
             white_uv,
             background: Color::BLACK,
@@ -431,6 +475,7 @@ impl Graphics {
             screenshot: None,
             scratch: Vec::new(),
             scratch_pts: Vec::new(),
+            circles: Circles::default(),
         };
         g.recreate_msaa();
         g.reset_frame();
@@ -475,15 +520,43 @@ impl Graphics {
         self.open_pass(Some(self.background));
     }
 
+    /// Whether the recorded frame would only put the pixels in the window that it
+    /// already shows, so there's no need to run it.
+    fn is_unchanged(&self) -> bool {
+        self.skip_unchanged
+            && self.vsync()
+            && self.screenshot.is_none()
+            && self.shown_writes == Some(self.gpu.writes())
+            && self.frame.same_as(&self.shown)
+            && self.frame.is_repeatable()
+    }
+
+    /// The next frame is drawn even if it's the same as the last one.
+    fn forget_shown(&mut self) {
+        self.shown_writes = None;
+    }
+
     /// Renders what was recorded. With `present` unset nothing goes to the window
-    /// (canvases are still drawn), for a frame the game wasn't asked to draw.
-    pub(crate) fn end_frame(&mut self, present: bool) {
+    /// (canvases are still drawn), for a frame the game wasn't asked to draw. With
+    /// `may_skip`, a frame the window already shows isn't rendered again.
+    pub(crate) fn end_frame(&mut self, present: bool, may_skip: bool) -> Shown {
         if self.state.canvas.is_some() {
             log::warn!("set_canvas(None) was not called before the end of draw()");
             self.set_canvas(None);
         }
         self.atlas.flush();
         self.frame.close_cmd();
+        if present && may_skip && self.is_unchanged() {
+            self.frame_index += 1;
+            self.reset_frame();
+            return Shown::Unchanged;
+        }
+        self.prepare_screenshot();
+        if self.msaa_view.is_some() && self.msaa_transient && screen_needs_storage(&self.frame) {
+            self.msaa_transient = false;
+            self.recreate_msaa();
+        }
+        let writes = self.gpu.writes();
 
         let mut surface_texture = None;
         let mut reconfigure = false;
@@ -554,11 +627,14 @@ impl Graphics {
         if let Some(st) = surface_texture {
             framelog::time(Phase::Present, || self.gpu.queue.present(st));
         }
-        if reconfigure {
-            self.configure_surface();
-        }
         if surface_texture_presented {
             self.surface_recovery.ok();
+            self.shown_writes = Some(writes);
+        } else {
+            self.shown_writes = None;
+        }
+        if reconfigure {
+            self.configure_surface();
         }
         if surface_lost {
             self.surface_recovery.lost(Instant::now());
@@ -566,7 +642,20 @@ impl Graphics {
         self.recover_surface();
         self.check_health();
         self.frame_index += 1;
+        std::mem::swap(&mut self.frame, &mut self.shown);
         self.reset_frame();
+        Shown::Drawn
+    }
+
+    /// Lets the window be read back if a screenshot is due. It isn't set up for that
+    /// from the start, because then an Apple GPU can't compress what it draws to the
+    /// window, and every frame costs more memory traffic for a feature few games use.
+    fn prepare_screenshot(&mut self) {
+        let copy = wgpu::TextureUsages::COPY_SRC;
+        if self.screenshot.is_some() && !self.config.usage.contains(copy) {
+            self.config.usage |= copy;
+            self.configure_surface();
+        }
     }
 
     /// Gets a lost window surface back, or stops the game if it won't come back.
@@ -631,6 +720,7 @@ impl Graphics {
     /// Applies the settings to the surface. If that fails it counts as lost,
     /// which gets retried at the end of a frame.
     fn configure_surface(&mut self) {
+        self.forget_shown();
         if let Some(surface) = &self.surface {
             let device = &self.gpu.device;
             let (_, error) = catch_errors(device, || surface.configure(device, &self.config));
@@ -643,6 +733,7 @@ impl Graphics {
 
     /// Lets go of the window's surface while the app is in the background.
     pub(crate) fn suspend(&mut self) {
+        self.forget_shown();
         self.surface_hidden = false;
         self.surface = None;
         self.surface_recovery.ok();
@@ -677,7 +768,11 @@ impl Graphics {
                     sample_count: self.msaa,
                     dimension: wgpu::TextureDimension::D2,
                     format: self.view_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: if self.msaa_transient {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+                    } else {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                    },
                     view_formats: &[],
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
@@ -1218,7 +1313,7 @@ impl Graphics {
         })
     }
 
-    fn new_cmd(&mut self, texture: Arc<wgpu::BindGroup>, geometry: Geometry, globals_offset: u32) {
+    fn new_cmd(&mut self, image: &Image, geometry: Geometry, globals_offset: u32) {
         self.frame.close_cmd();
         self.fast_tex = 0;
         let start = match geometry {
@@ -1229,7 +1324,8 @@ impl Graphics {
         self.frame.cmds.push(DrawCmd {
             shader: self.state.shader.as_ref().map(|s| s.inner.clone()),
             blend: self.state.blend,
-            texture,
+            texture: image.current_bind_group(),
+            image: image.id(),
             geometry,
             start,
             end: start,
@@ -1254,7 +1350,7 @@ impl Graphics {
                 GeomKind::Quads => Geometry::Quads,
                 GeomKind::Mesh => Geometry::Mesh,
             };
-            self.new_cmd(tex.current_bind_group(), geometry, self.pass_globals);
+            self.new_cmd(tex, geometry, self.pass_globals);
             self.batch = Some((kind, id));
         }
     }
@@ -1322,15 +1418,19 @@ impl Graphics {
         };
         let first = apply(&pts[0]);
         let mut prev = apply(&pts[1]);
-        self.frame.quads.reserve(pts.len() - 2);
-        for p in &pts[2..] {
-            let cur = apply(p);
-            self.frame
-                .quads
-                .push(QuadInstance::triangle(first, prev, cur, uv, c));
-            prev = cur;
+        // Two triangles of the fan at a time.
+        let (pairs, last) = pts[2..].as_chunks::<2>();
+        self.frame.quads.reserve(pairs.len() + 1);
+        for [a, b] in pairs {
+            let (a, b) = (apply(a), apply(b));
+            self.frame.quads.push(QuadInstance::solid([first, prev, a, b], uv, c));
+            prev = b;
         }
-        self.frame.triangle_instances += pts.len() as u32 - 2;
+        if let [p] = last {
+            let p = apply(p);
+            self.frame.quads.push(QuadInstance::solid([first, prev, p, p], uv, c));
+            self.frame.triangle_instances += 1;
+        }
     }
 
     /// Strokes a polyline with the current line width using miter joins.
@@ -1407,7 +1507,7 @@ impl Graphics {
             });
         } else {
             let segments = if closed { n } else { n - 1 };
-            self.frame.quads.reserve(segments * 2);
+            self.frame.quads.reserve(segments);
             for i in 0..segments {
                 let j = (i + 1) % n;
                 let (a0, a1, b0, b1) = (
@@ -1416,11 +1516,10 @@ impl Graphics {
                     offsets[j * 2],
                     offsets[j * 2 + 1],
                 );
-                let quads = &mut self.frame.quads;
-                quads.push(QuadInstance::triangle(a0, b0, b1, [u, v], c));
-                quads.push(QuadInstance::triangle(a0, b1, a1, [u, v], c));
+                self.frame
+                    .quads
+                    .push(QuadInstance::solid([a0, b0, b1, a1], [u, v], c));
             }
-            self.frame.triangle_instances += segments as u32 * 2;
         }
         self.scratch = offsets;
     }
@@ -1495,19 +1594,21 @@ impl Graphics {
             return self.rectangle(mode, x, y, w, h);
         }
         let per_corner = (self.segments_for(r) / 4).max(2);
+        let circle = self.circles.get(per_corner * 4);
         self.with_points(
             |pts| {
+                // Each with the quarter of the circle it starts.
                 let corners = [
-                    (x + w - r, y + r, 1.5),
-                    (x + w - r, y + h - r, 0.0),
-                    (x + r, y + h - r, 0.5),
-                    (x + r, y + r, 1.0),
+                    (x + w - r, y + r, 3),
+                    (x + w - r, y + h - r, 0),
+                    (x + r, y + h - r, 1),
+                    (x + r, y + r, 2),
                 ];
-                for (cx, cy, start) in corners {
-                    for i in 0..=per_corner {
-                        let a = (start + 0.5 * i as f32 / per_corner as f32) * std::f32::consts::PI;
-                        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
-                    }
+                for (cx, cy, quarter) in corners {
+                    pts.extend((0..=per_corner).map(|i| {
+                        let [c, s] = circle[(quarter * per_corner + i) % circle.len()];
+                        [cx + r * c, cy + r * s]
+                    }));
                 }
             },
             |g, pts| g.shape(mode, pts),
@@ -1523,14 +1624,9 @@ impl Graphics {
     pub fn ellipse(&mut self, mode: DrawMode, x: f32, y: f32, rx: f32, ry: f32) {
         self.ensure_pass();
         let n = self.segments_for(rx.max(ry));
+        let circle = self.circles.get(n);
         self.with_points(
-            |pts| {
-                let step = std::f32::consts::TAU / n as f32;
-                pts.extend((0..n).map(|i| {
-                    let (s, c) = (i as f32 * step).sin_cos();
-                    [x + rx * c, y + ry * s]
-                }));
-            },
+            |pts| pts.extend(circle.iter().map(|[c, s]| [x + rx * c, y + ry * s])),
             |g, pts| g.shape(mode, pts),
         );
     }
@@ -1752,7 +1848,7 @@ impl Graphics {
         let tint = params.color.unwrap_or(self.state.color);
         let globals = self.push_globals(&mvp, tint);
         self.new_cmd(
-            batch.image().current_bind_group(),
+            batch.image(),
             Geometry::Retained { instances },
             globals,
         );
@@ -1793,12 +1889,8 @@ impl Graphics {
         let face = font.face.clone();
         let line_advance = font.line_advance();
 
-        let wrapped;
         let lines: Vec<&str> = match wrap {
-            Some((limit, _)) => {
-                wrapped = font.wrap(text, limit);
-                wrapped.iter().map(String::as_str).collect()
-            }
+            Some((limit, _)) => font.wrap_lines(text, limit),
             None => text.split('\n').collect(),
         };
         let block = if params.anchor.is_some() {
@@ -1830,6 +1922,7 @@ impl Graphics {
         let ascent = scaled.ascent().round();
         let color = params.color.map_or(self.state.color8, Color::to_rgba8);
 
+        let glyphs = self.atlas.ascii_set(&face, scale);
         let mut page_img: Option<(usize, Image)> = None;
         for (li, line) in lines.iter().enumerate() {
             let x_off = match wrap {
@@ -1839,20 +1932,15 @@ impl Graphics {
             };
             let x_off = (x_off * dpi).round();
             let baseline = (li as f32 * line_advance * dpi).round() + ascent;
-            let mut pen = 0.0f32;
-            let mut prev = None;
+            let mut pen = face.pen(scale);
             for ch in line.chars() {
-                let id = scaled.glyph_id(ch);
-                if let Some(p) = prev {
-                    pen += scaled.kern(p, id);
-                }
-                prev = Some(id);
-                if let Some(e) = self.atlas.glyph(&face, id, scale) {
+                let (id, x) = pen.next(ch);
+                if let Some(e) = self.atlas.char_glyph(glyphs, ch, &face, id, scale) {
                     if page_img.as_ref().is_none_or(|(p, _)| *p != e.page) {
                         page_img = Some((e.page, self.atlas.page_image(e.page).clone()));
                     }
                     let img = &page_img.as_ref().unwrap().1;
-                    let gx = (x_off + pen.round() + e.offset[0]) / dpi;
+                    let gx = (x_off + x.round() + e.offset[0]) / dpi;
                     let gy = (baseline + e.offset[1]) / dpi;
                     self.push_quad(
                         img,
@@ -1865,7 +1953,6 @@ impl Graphics {
                         color,
                     );
                 }
-                pen += scaled.h_advance(id);
             }
         }
     }

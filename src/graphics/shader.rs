@@ -37,8 +37,9 @@ fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2)
     return out;
 }
 
-// Instanced quads: corners p0 (uv0), p1 (u1, v0), p2 (u0, v1) and p1 + p2 - p0.
-// kind 1 is a triangle (p0, p1, p2); its second half collapses to a point.
+// Instanced quads, drawn as the corners 0 1 3 and 0 3 2. Textured ones have p0 (uv0),
+// p1 (u1, v0), p2 (u0, v1) and p1 + p2 - p0. Solid ones (kind 1) sample the texel at
+// uv.xy, and uv.zw is their last corner.
 @vertex
 fn vs_quad(
     @builtin(vertex_index) vi: u32,
@@ -49,17 +50,18 @@ fn vs_quad(
     @location(4) color: vec4<f32>,
     @location(5) kind: u32,
 ) -> VsOut {
-    // Two triangles: (0,0) (1,0) (1,1) / (0,0) (1,1) (0,1).
-    var cx = select(0.0, 1.0, vi == 1u || vi == 2u || vi == 4u);
-    var cy = select(0.0, 1.0, vi == 2u || vi == 4u || vi == 5u);
+    let cx = f32(vi & 1u);
+    let cy = f32(vi >> 1u);
+    var pos = p0 + cx * (p1 - p0) + cy * (p2 - p0);
+    var corner_uv = mix(uv.xy, uv.zw, vec2<f32>(cx, cy));
     if kind != 0u {
-        cx = select(0.0, 1.0, vi == 1u);
-        cy = select(0.0, 1.0, vi == 2u);
+        // Picked and not computed, so that neighbouring pieces meet exactly.
+        pos = select(select(p0, p1, vi == 1u), select(p2, uv.zw, vi == 3u), vi > 1u);
+        corner_uv = uv.xy;
     }
-    let pos = p0 + cx * (p1 - p0) + cy * (p2 - p0);
     var out: VsOut;
     out.position = globals.transform * vec4<f32>(pos, 0.0, 1.0);
-    out.uv = mix(uv.xy, uv.zw, vec2<f32>(cx, cy));
+    out.uv = corner_uv;
     out.color = color * globals.tint;
     return out;
 }

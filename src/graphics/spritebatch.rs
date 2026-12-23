@@ -136,6 +136,7 @@ impl SpriteBatch {
         }
         let b = slot.as_mut().unwrap();
         if self.dirty.replace(false) {
+            gpu.wrote();
             gpu.queue
                 .write_buffer(&b.instances, 0, bytemuck::cast_slice(&self.sprites));
         }

@@ -105,15 +105,17 @@ impl BlendMode {
     }
 }
 
-/// One textured quad (or, with `kind == TRIANGLE_KIND`, one triangle) of
-/// immediate-mode geometry. The vertex shader expands it into its corners, so a
-/// sprite costs 48 bytes of upload instead of four vertices plus six indices
-/// (104 bytes).
+/// One textured quad (or, with `kind == SOLID_KIND`, any four-cornered piece of a
+/// shape) of immediate-mode geometry. The vertex shader expands it into its
+/// corners, so a sprite costs 48 bytes of upload instead of four vertices plus six
+/// indices (104 bytes).
 ///
-/// For a quad, `p0`, `p1` and `p2` are the corners at uv `(u0, v0)`,
+/// For a textured quad, `p0`, `p1` and `p2` are the corners at uv `(u0, v0)`,
 /// `(u1, v0)` and `(u0, v1)`; the fourth corner is `p1 + p2 - p0` (an affine
-/// transform of a rectangle is always a parallelogram). For a triangle they are
-/// its three corners and it samples the texel at `(u0, v0)`.
+/// transform of a rectangle is always a parallelogram). A solid one samples a single
+/// texel, at `(u0, v0)`, which leaves the other two numbers free to hold its fourth
+/// corner. It's drawn as the triangles `p0 p1 p3` and `p0 p3 p2`, so it covers two
+/// neighbouring triangles of a shape, or one if two corners are the same.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct QuadInstance {
@@ -126,26 +128,21 @@ pub(crate) struct QuadInstance {
 }
 
 pub(crate) const QUAD_KIND: u32 = 0;
-pub(crate) const TRIANGLE_KIND: u32 = 1;
+pub(crate) const SOLID_KIND: u32 = 1;
 const INSTANCE_SIZE: u64 = std::mem::size_of::<QuadInstance>() as u64;
 
 impl QuadInstance {
-    /// A solid triangle sampling the texel at `uv`.
+    /// The solid triangles `a b c` and `a c d`, sampling the texel at `uv`.
     #[inline(always)]
-    pub fn triangle(
-        p0: [f32; 2],
-        p1: [f32; 2],
-        p2: [f32; 2],
-        uv: [f32; 2],
-        color: [u8; 4],
-    ) -> Self {
+    pub fn solid(corners: [[f32; 2]; 4], uv: [f32; 2], color: [u8; 4]) -> Self {
+        let [a, b, c, d] = corners;
         QuadInstance {
-            p0,
-            p1,
-            p2,
-            uv: [uv[0], uv[1], uv[0], uv[1]],
+            p0: a,
+            p1: b,
+            p2: d,
+            uv: [uv[0], uv[1], c[0], c[1]],
             color,
-            kind: TRIANGLE_KIND,
+            kind: SOLID_KIND,
         }
     }
 }
@@ -181,6 +178,8 @@ pub(crate) struct DrawCmd {
     pub shader: Option<Arc<ShaderInner>>,
     pub blend: BlendMode,
     pub texture: Arc<wgpu::BindGroup>,
+    /// Which [`Image`] `texture` belongs to.
+    pub image: u64,
     pub geometry: Geometry,
     /// Range of quad instances (quads, sprite batches) or indices (meshes).
     pub start: u32,
@@ -201,7 +200,7 @@ pub(crate) struct Pass {
 #[derive(Default)]
 pub(crate) struct FrameData {
     pub quads: Vec<QuadInstance>,
-    /// How many `quads` entries are triangles (only used for stats).
+    /// How many `quads` entries are a single triangle (only used for stats).
     pub triangle_instances: u32,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -235,6 +234,82 @@ impl FrameData {
                 Geometry::Retained { .. } => {}
             }
         }
+    }
+}
+
+impl FrameData {
+    /// Whether running this frame's commands gives the same pixels as running
+    /// `other`'s, as long as the textures they start from are the same.
+    ///
+    /// What's cheap to compare goes first. The quads are by far the most, but
+    /// comparing them takes a fraction of the time that recording them did, and it
+    /// ends at the first one that moved.
+    pub fn same_as(&self, other: &FrameData) -> bool {
+        self.quads.len() == other.quads.len()
+            && self.cmds.len() == other.cmds.len()
+            && self.passes.len() == other.passes.len()
+            && self.uniforms == other.uniforms
+            && self.passes.iter().zip(&other.passes).all(|(a, b)| a.same_as(b))
+            && self.cmds.iter().zip(&other.cmds).all(|(a, b)| a.same_as(b))
+            && self.indices == other.indices
+            && bytemuck::cast_slice::<_, u8>(&self.vertices) == bytemuck::cast_slice::<_, u8>(&other.vertices)
+            && bytemuck::cast_slice::<_, u8>(&self.quads) == bytemuck::cast_slice::<_, u8>(&other.quads)
+    }
+
+    /// Whether running this frame twice in a row gives the same pixels twice. Not if
+    /// it builds on what the last one left in a canvas: by drawing into one without
+    /// clearing it (trails that fade out), or by drawing one before it's redrawn
+    /// (feedback effects).
+    pub fn is_repeatable(&self) -> bool {
+        let target = |i: usize| self.passes[i].target.as_ref().map(Image::id);
+        let images = |i: usize| {
+            let end = self.passes.get(i + 1).map_or(self.cmds.len(), |p| p.cmd_start);
+            self.cmds[self.passes[i].cmd_start..end].iter().map(|cmd| cmd.image)
+        };
+        repeatable(self.passes.len(), target, |i| self.passes[i].clear.is_some(), images)
+    }
+}
+
+/// [`FrameData::is_repeatable`] for `passes` passes: the canvas each draws into (or
+/// `None` for the window), whether it clears it first, and the images it draws.
+fn repeatable<I: Iterator<Item = u64>>(
+    passes: usize,
+    target: impl Fn(usize) -> Option<u64>,
+    clears: impl Fn(usize) -> bool,
+    images: impl Fn(usize) -> I,
+) -> bool {
+    (0..passes).all(|i| {
+        let drawn_before = |canvas: u64| (0..i).any(|p| target(p) == Some(canvas));
+        let drawn_later = |canvas: u64| (i..passes).any(|p| target(p) == Some(canvas));
+        let builds_on_the_last = target(i).is_some_and(|canvas| !clears(i) && !drawn_before(canvas));
+        !builds_on_the_last && !images(i).any(|image| drawn_later(image) && !drawn_before(image))
+    })
+}
+
+impl Pass {
+    fn same_as(&self, other: &Pass) -> bool {
+        self.cmd_start == other.cmd_start
+            && self.clear == other.clear
+            && self.target.as_ref().map(Image::id) == other.target.as_ref().map(Image::id)
+    }
+}
+
+impl DrawCmd {
+    /// Resources are compared by address. Both frames hold on to theirs, so none
+    /// can have been freed and its address reused.
+    fn same_as(&self, other: &DrawCmd) -> bool {
+        let geometry = match (&self.geometry, &other.geometry) {
+            (Geometry::Quads, Geometry::Quads) | (Geometry::Mesh, Geometry::Mesh) => true,
+            (Geometry::Retained { instances: a }, Geometry::Retained { instances: b }) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        geometry
+            && self.shader.as_ref().map(Arc::as_ptr) == other.shader.as_ref().map(Arc::as_ptr)
+            && self.blend == other.blend
+            && Arc::ptr_eq(&self.texture, &other.texture)
+            && (self.start, self.end) == (other.start, other.end)
+            && self.scissor == other.scissor
+            && (self.globals_offset, self.uniforms_offset) == (other.globals_offset, other.uniforms_offset)
     }
 }
 
@@ -534,6 +609,9 @@ pub(crate) struct Renderer {
     vertex_buffer: GrowBuffer,
     index_buffer: GrowBuffer,
     uniform_buffer: GrowBuffer,
+    /// The two triangles every quad instance is drawn as, so that its corners are
+    /// worked out once each and not six times for the four of them.
+    quad_indices: wgpu::Buffer,
     staging: Staging,
     uniform_bind_group: wgpu::BindGroup,
     pub uniform_align: u32,
@@ -575,6 +653,31 @@ fn plan_clears(passes: &[Pass], cmd_count: usize, plan: &mut Vec<PassClear>) {
             }
         }
     }
+}
+
+/// Whether pass `i` has draws, or a clear of its own.
+fn pass_runs(passes: &[Pass], cmd_count: usize, plan: &[PassClear], i: usize) -> bool {
+    let end = passes.get(i + 1).map_or(cmd_count, |p| p.cmd_start);
+    match plan[i] {
+        PassClear::Skip => false,
+        PassClear::Run(clear) => clear.is_some() || passes[i].cmd_start != end,
+    }
+}
+
+/// The last pass that draws to the window, after which nothing needs its samples.
+fn last_screen_pass(passes: &[Pass], cmd_count: usize, plan: &[PassClear]) -> Option<usize> {
+    (0..passes.len()).rfind(|&i| passes[i].target.is_none() && pass_runs(passes, cmd_count, plan, i))
+}
+
+/// Whether the window is drawn in more than one pass, so that what the first draws
+/// has to be kept for the next.
+pub(crate) fn screen_needs_storage(frame: &FrameData) -> bool {
+    let mut plan = Vec::new();
+    plan_clears(&frame.passes, frame.cmds.len(), &mut plan);
+    let on_screen = |i: &usize| {
+        frame.passes[*i].target.is_none() && pass_runs(&frame.passes, frame.cmds.len(), &plan, *i)
+    };
+    (0..frame.passes.len()).filter(on_screen).count() > 1
 }
 
 impl Renderer {
@@ -639,6 +742,18 @@ impl Renderer {
             wgpu::BufferUsages::UNIFORM,
             1 << 16,
         );
+        let quad_indices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("love2drs quad indices"),
+            size: std::mem::size_of_val(&QUAD_INDICES) as u64,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
+        });
+        match quad_indices.slice(..).get_mapped_range_mut() {
+            Ok(mut view) => view.slice(..).copy_from_slice(bytemuck::cast_slice(&QUAD_INDICES)),
+            // Only a lost device does this, which ends the game by itself.
+            Err(e) => log::error!("can't write to a new buffer: {e}"),
+        }
+        quad_indices.unmap();
         let uniform_bind_group =
             Self::make_uniform_bind_group(device, &uniform_layout, &uniform_buffer.buffer);
         Renderer {
@@ -652,6 +767,7 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             uniform_buffer,
+            quad_indices,
             staging: Staging::new(),
             uniform_bind_group,
             uniform_align,
@@ -850,6 +966,7 @@ impl Renderer {
             let Some((format, samples)) = target_info(pass) else {
                 continue;
             };
+            let mut last = None;
             for cmd in &frame.cmds[pass_range(i)] {
                 let key = PipelineKey {
                     shader: cmd.shader.as_ref().map_or(0, |s| s.id),
@@ -858,12 +975,16 @@ impl Renderer {
                     samples,
                     kind: cmd.geometry.kind(),
                 };
-                self.ensure_pipeline(key, cmd.shader.as_deref());
+                if last != Some(key) {
+                    self.ensure_pipeline(key, cmd.shader.as_deref());
+                    last = Some(key);
+                }
             }
         }
 
         let mut clears = std::mem::take(&mut self.clears);
         plan_clears(&frame.passes, frame.cmds.len(), &mut clears);
+        let last_on_screen = last_screen_pass(&frame.passes, frame.cmds.len(), &clears);
         for (i, pass) in frame.passes.iter().enumerate() {
             let Some((format, samples)) = target_info(pass) else {
                 continue;
@@ -872,12 +993,20 @@ impl Renderer {
             let PassClear::Run(clear) = clears[i] else {
                 continue;
             };
-            if range.is_empty() && clear.is_none() {
+            if !pass_runs(&frame.passes, frame.cmds.len(), &clears, i) {
                 continue;
             }
-            let (view, resolve, size) = match (&pass.target, screen) {
-                (Some(img), _) => (&img.inner.view, None, (img.width(), img.height())),
-                (None, Some(s)) => (s.view, s.resolve, s.size),
+            // The samples of an anti-aliased screen are only needed until they're
+            // averaged into the window, after the last pass that draws to it. Keeping
+            // them would have a phone's GPU write all four per pixel out to memory.
+            let (view, resolve, store, size) = match (&pass.target, screen) {
+                (Some(img), _) => (&img.inner.view, None, wgpu::StoreOp::Store, (img.width(), img.height())),
+                (None, Some(s)) => match s.resolve {
+                    Some(window) if Some(i) == last_on_screen => {
+                        (s.view, Some(window), wgpu::StoreOp::Discard, s.size)
+                    }
+                    _ => (s.view, None, wgpu::StoreOp::Store, s.size),
+                },
                 (None, None) => continue,
             };
             let load = match clear {
@@ -892,7 +1021,7 @@ impl Renderer {
                     resolve_target: resolve,
                     ops: wgpu::Operations {
                         load,
-                        store: wgpu::StoreOp::Store,
+                        store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -912,7 +1041,8 @@ impl Renderer {
             let mut last_texture: *const wgpu::BindGroup = std::ptr::null();
             let mut last_uniforms: Option<(u32, u32)> = None;
             let mut last_scissor: Option<[u32; 4]> = None;
-            let mut mesh_bound = false;
+            // Whose index buffer is bound.
+            let mut indices: Option<GeomKind> = None;
 
             for cmd in &frame.cmds[range] {
                 if cmd.end <= cmd.start {
@@ -952,13 +1082,13 @@ impl Renderer {
                 let count = cmd.end - cmd.start;
                 match &cmd.geometry {
                     Geometry::Mesh => {
-                        if !mesh_bound {
+                        if indices != Some(GeomKind::Mesh) {
                             rpass.set_vertex_buffer(0, self.vertex_buffer.buffer.slice(..));
                             rpass.set_index_buffer(
                                 self.index_buffer.buffer.slice(..),
                                 wgpu::IndexFormat::Uint32,
                             );
-                            mesh_bound = true;
+                            indices = Some(GeomKind::Mesh);
                         }
                         rpass.draw_indexed(cmd.start..cmd.end, 0, 0..1);
                         stats.triangles += count / 3;
@@ -973,8 +1103,11 @@ impl Renderer {
                         let start = cmd.start as u64 * INSTANCE_SIZE;
                         let end = cmd.end as u64 * INSTANCE_SIZE;
                         rpass.set_vertex_buffer(0, buffer.slice(start..end));
-                        mesh_bound = false;
-                        rpass.draw(0..6, 0..count);
+                        if indices != Some(GeomKind::Quads) {
+                            rpass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint16);
+                            indices = Some(GeomKind::Quads);
+                        }
+                        rpass.draw_indexed(0..6, 0, 0..count);
                         stats.triangles += count * 2;
                     }
                 }
@@ -998,6 +1131,8 @@ impl Renderer {
     }
 }
 
+/// Corners 0 to 3 are `p0`, `p1`, `p2` and the one across from `p0`.
+const QUAD_INDICES: [u16; 6] = [0, 1, 3, 0, 3, 2];
 const QUAD_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
     0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Unorm8x4, 5 => Uint32
 ];
@@ -1049,6 +1184,43 @@ mod tests {
         // A chain of them leaves one pass.
         let plan = planned(&[pass(red, 0), pass(None, 0), pass(None, 0)], 2);
         assert_eq!(plan, vec![PassClear::Skip, PassClear::Skip, PassClear::Run(red)]);
+    }
+
+    #[test]
+    fn only_the_last_pass_on_the_screen_can_let_go_of_its_samples() {
+        let red = Some(Color::rgb(1.0, 0.0, 0.0));
+        let last = |passes: &[Pass], cmds: usize| last_screen_pass(passes, cmds, &planned(passes, cmds));
+        assert_eq!(last(&[pass(red, 0)], 3), Some(0));
+        // Back on the screen with nothing drawn: that pass never runs.
+        assert_eq!(last(&[pass(red, 0), pass(None, 3)], 3), Some(0));
+        assert_eq!(last(&[pass(red, 0), pass(None, 2)], 3), Some(1));
+
+        let frame = |passes: Vec<Pass>| FrameData { passes, ..Default::default() };
+        assert!(!screen_needs_storage(&frame(vec![pass(red, 0), pass(None, 0)])));
+    }
+
+    #[test]
+    fn a_frame_that_builds_on_the_last_one_isnt_repeatable() {
+        const WINDOW: Option<u64> = None;
+        const A: u64 = 7;
+        const B: u64 = 8;
+        let check = |passes: &[(Option<u64>, bool, &[u64])]| {
+            let images = |i: usize| passes[i].2.iter().copied();
+            repeatable(passes.len(), |i| passes[i].0, |i| passes[i].1, images)
+        };
+        assert!(check(&[]));
+        assert!(check(&[(WINDOW, true, &[1, 2])]));
+        // A canvas made anew each frame, and one that was finished before this frame.
+        assert!(check(&[(Some(A), true, &[1]), (WINDOW, true, &[A])]));
+        assert!(check(&[(WINDOW, true, &[A])]));
+        // Going back to a canvas after it was cleared.
+        assert!(check(&[(Some(A), true, &[1]), (Some(B), true, &[A]), (Some(A), false, &[B])]));
+        // Trails: drawn on top of the last frame's.
+        assert!(!check(&[(Some(A), false, &[1]), (WINDOW, true, &[A])]));
+        // Feedback: B still has the last frame's picture when A draws it.
+        assert!(!check(&[(Some(A), true, &[B]), (Some(B), true, &[A]), (WINDOW, true, &[B])]));
+        // The window gets a canvas before its new picture is drawn.
+        assert!(!check(&[(WINDOW, true, &[A]), (Some(A), true, &[1])]));
     }
 
     #[test]

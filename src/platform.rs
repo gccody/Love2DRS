@@ -15,6 +15,105 @@ pub(crate) fn init() {
     }
 }
 
+/// Whether an overlay is drawn by hooking into the game's own frames, so that it
+/// would freeze if the game stopped presenting them. That's Steam's on a desktop.
+/// On a Steam Deck the compositor draws it.
+pub(crate) fn overlay_needs_frames() -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0");
+    !MOBILE && ["SteamGameId", "SteamAppId", "SteamOverlayGameId"].into_iter().any(set) && !set("SteamDeck")
+}
+
+/// Whether the machine is running on its battery. Only for choosing between two GPUs,
+/// so phones, which have one, don't say.
+pub(crate) fn on_battery() -> bool {
+    #[cfg(target_os = "linux")]
+    return linux_on_battery(std::path::Path::new("/sys/class/power_supply"));
+    #[cfg(windows)]
+    return windows_on_battery();
+    #[cfg(target_os = "macos")]
+    return macos_on_battery();
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    false
+}
+
+/// A battery is draining and there's no charger. Mice and headsets are listed here
+/// with batteries of their own, which say they belong to a `Device`.
+#[cfg(target_os = "linux")]
+fn linux_on_battery(supplies: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(supplies) else {
+        return false;
+    };
+    let mut draining = false;
+    for supply in entries.flatten() {
+        let is = |file: &str, value: &str| {
+            std::fs::read_to_string(supply.path().join(file)).is_ok_and(|text| text.trim() == value)
+        };
+        if is("scope", "Device") {
+            continue;
+        }
+        if is("type", "Battery") {
+            draining |= is("status", "Discharging");
+        } else if is("online", "1") {
+            return false;
+        }
+    }
+    draining
+}
+
+#[cfg(windows)]
+fn windows_on_battery() -> bool {
+    /// `SYSTEM_POWER_STATUS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct PowerStatus {
+        ac_line: u8,
+        battery_flag: u8,
+        battery_percent: u8,
+        system_flag: u8,
+        battery_seconds: u32,
+        battery_full_seconds: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
+    }
+    const OFFLINE: u8 = 0;
+    let mut status = PowerStatus::default();
+    // SAFETY: it's a struct of the type the call fills in.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    ok && status.ac_line == OFFLINE
+}
+
+#[cfg(target_os = "macos")]
+fn macos_on_battery() -> bool {
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSGetProvidingPowerSourceType(info: *const c_void) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringGetCString(string: *const c_void, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFRelease(object: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    let mut name: [c_char; 64] = [0; 64];
+    // SAFETY: these are the documented signatures. The type is a constant string that
+    // needn't be released, and what's in the buffer ends in a zero if the copy worked.
+    unsafe {
+        let info = IOPSCopyPowerSourcesInfo();
+        if info.is_null() {
+            return false;
+        }
+        let kind = IOPSGetProvidingPowerSourceType(info);
+        let copied = !kind.is_null() && CFStringGetCString(kind, name.as_mut_ptr(), 64, UTF8) != 0;
+        CFRelease(info);
+        copied && CStr::from_ptr(name.as_ptr()) == c"Battery Power"
+    }
+}
+
 /// Makes `fn main` the entry point on Android, where the OS loads the game as
 /// a library instead of running an executable. Put it next to `main`. It
 /// expands to nothing on other platforms, and iOS runs `main` directly.
@@ -206,7 +305,7 @@ mod ios {
 #[cfg(target_os = "android")]
 pub use android::{__android_entry, MainResult, android_app};
 #[cfg(target_os = "android")]
-pub(crate) use android::window_insets;
+pub(crate) use android::{display_refresh_rate, window_insets};
 #[cfg(all(target_os = "android", feature = "gamepad"))]
 pub(crate) use android::{sdk_version, with_jni};
 
@@ -322,6 +421,21 @@ mod android {
         )))
     }
 
+    /// How often the display refreshes in Hz, which winit doesn't tell on Android:
+    /// `activity.getWindowManager().getDefaultDisplay().getRefreshRate()`
+    pub(crate) fn display_refresh_rate() -> Option<f32> {
+        let rate = with_jni(|env, activity| {
+            let windows = env
+                .call_method(activity, "getWindowManager", "()Landroid/view/WindowManager;", &[])?
+                .l()?;
+            let display = env
+                .call_method(&windows, "getDefaultDisplay", "()Landroid/view/Display;", &[])?
+                .l()?;
+            env.call_method(&display, "getRefreshRate", "()F", &[])?.f()
+        });
+        rate.filter(|rate| rate.is_finite() && *rate > 0.0)
+    }
+
     /// What `fn main` may return: nothing or a `Result`.
     #[doc(hidden)]
     pub trait MainResult {
@@ -368,5 +482,31 @@ mod android {
             std::thread::sleep(FINISH_GRACE);
             std::process::exit(0);
         });
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux_on_battery;
+
+    #[test]
+    fn only_the_machines_own_battery_counts() {
+        let dir = std::env::temp_dir().join(format!("love2drs-power-{}", std::process::id()));
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let supply = dir.join(name);
+            std::fs::create_dir_all(&supply).unwrap();
+            for (file, value) in files {
+                std::fs::write(supply.join(file), format!("{value}\n")).unwrap();
+            }
+        };
+        assert!(!linux_on_battery(&dir), "a desktop may have none of this");
+        supply("mouse", &[("type", "Battery"), ("scope", "Device"), ("status", "Discharging")]);
+        assert!(!linux_on_battery(&dir));
+        supply("BAT0", &[("type", "Battery"), ("status", "Discharging")]);
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        assert!(linux_on_battery(&dir));
+        supply("AC", &[("type", "Mains"), ("online", "1")]);
+        assert!(!linux_on_battery(&dir), "a weak charger can leave the battery draining");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
