@@ -5,10 +5,13 @@
 //! busy time split by phase, so a change can be judged without a profiler:
 //!
 //! ```text
-//! love2drs: 240 frames, 240 wakeups (0 by the OS) in 1.00 s, busy 5.4%, cpu 9.8% | ms per frame:
-//! input 0.00, update 0.01, draw 0.05, acquire 3.79, encode 0.06, submit 0.10, present 0.10 | 2 passes,
-//! 28 draws per frame | gpu ms per pass: 0.142 + 0.120 = 6.3% busy
+//! love2drs: 240 frames (0 unchanged), 240 wakeups (0 by the OS) in 1.00 s, busy 5.4%, cpu 9.8% |
+//! ms per frame: input 0.00, update 0.01, draw 0.05, acquire 3.79, encode 0.06, submit 0.10, present 0.10 |
+//! 2 passes, 28 draws per frame | gpu ms per pass: 0.142 + 0.120 = 6.3% busy
 //! ```
+//!
+//! "Unchanged" frames drew what the window already showed, so the GPU never saw them.
+//! The passes and draws are those of the other frames.
 //!
 //! "By the OS" counts waits that a message cut short, such as the mouse moving. The
 //! GPU times need a driver with timestamp queries, and are left out without one.
@@ -198,6 +201,8 @@ pub(crate) struct FrameLog {
     /// Wakeups that weren't the loop's own doing: a message from the OS.
     woken: u32,
     frames: u32,
+    /// Frames that were the same as the one before, and so never reached the GPU.
+    unchanged: u32,
     passes: u32,
     draws: u32,
 }
@@ -211,6 +216,7 @@ impl FrameLog {
             wakeups: 0,
             woken: 0,
             frames: 0,
+            unchanged: 0,
             passes: 0,
             draws: 0,
         }
@@ -233,11 +239,16 @@ impl FrameLog {
         }
     }
 
-    /// A frame was drawn.
+    /// A frame was drawn, or found to be `unchanged`.
     #[inline]
-    pub fn frame(&mut self, stats: crate::graphics::FrameStats) {
-        if enabled() {
-            self.frames += 1;
+    pub fn frame(&mut self, stats: crate::graphics::FrameStats, unchanged: bool) {
+        if !enabled() {
+            return;
+        }
+        self.frames += 1;
+        if unchanged {
+            self.unchanged += 1;
+        } else {
             self.passes += stats.passes;
             self.draws += stats.draw_calls;
         }
@@ -258,6 +269,7 @@ impl FrameLog {
         let waited = Duration::from_nanos(nanos[Phase::Acquire as usize] + nanos[Phase::Present as usize]);
         let busy = self.busy.saturating_sub(waited);
         let frames = self.frames.max(1);
+        let drawn = (self.frames - self.unchanged).max(1);
         let phases: Vec<String> = NAMES
             .iter()
             .zip(nanos)
@@ -273,7 +285,7 @@ impl FrameLog {
         } else {
             let passes: Vec<String> = gpu.iter().filter(|ms| **ms > 0.0).map(|ms| format!("{ms:.3}")).collect();
             // Scaled up from the frames that were timed to all of them.
-            let share = gpu.iter().sum::<f64>() * self.frames as f64 / 10.0 / elapsed.as_secs_f64();
+            let share = gpu.iter().sum::<f64>() * (self.frames - self.unchanged) as f64 / 10.0 / elapsed.as_secs_f64();
             format!(" | gpu ms per pass: {} = {:.1}% busy", passes.join(" + "), share)
         };
         let cpu = match (self.cpu, cpu_time()) {
@@ -284,15 +296,16 @@ impl FrameLog {
             _ => String::new(),
         };
         print(&format!(
-            "love2drs: {} frames, {} wakeups ({} by the OS) in {:.2} s, busy {:.1}%{cpu} | ms per frame: {} | {} passes, {} draws per frame{gpu}",
+            "love2drs: {} frames ({} unchanged), {} wakeups ({} by the OS) in {:.2} s, busy {:.1}%{cpu} | ms per frame: {} | {} passes, {} draws per frame{gpu}",
             self.frames,
+            self.unchanged,
             self.wakeups,
             self.woken,
             elapsed.as_secs_f32(),
             100.0 * busy.as_secs_f32() / elapsed.as_secs_f32(),
             phases.join(", "),
-            self.passes / frames,
-            self.draws / frames,
+            self.passes / drawn,
+            self.draws / drawn,
         ));
         *self = FrameLog::new();
         self.since = now;

@@ -13,9 +13,88 @@ static DEFAULT_FONT_BYTES: &[u8] = include_bytes!("default_font/Hack-Regular.ttf
 pub(crate) struct FontFace {
     pub id: u64,
     pub font: FontArc,
+    /// Looked up once, as most text is ASCII and finding a character in a font file
+    /// is a search through its tables.
+    ascii: OnceLock<Box<[Char; ASCII]>>,
+}
+
+/// How many characters are looked up ahead of time.
+const ASCII: usize = 128;
+
+/// A character's glyph in a font, and how far it moves the pen, unscaled.
+#[derive(Clone, Copy)]
+pub(crate) struct Char {
+    pub id: GlyphId,
+    advance: f32,
+}
+
+/// Steps along a line of text at one scale, one character at a time.
+pub(crate) struct Pen<'a> {
+    face: &'a FontFace,
+    ascii: &'a [Char; ASCII],
+    /// Pixels per font unit.
+    unit: f32,
+    x: f32,
+    prev: Option<GlyphId>,
+    /// The advance of the last character, which only counts once there's a next one
+    /// or the line ends.
+    advance: f32,
+}
+
+impl Pen<'_> {
+    /// Moves on to `ch`. Returns its glyph and where it goes.
+    #[inline(always)]
+    pub fn next(&mut self, ch: char) -> (GlyphId, f32) {
+        let char = match self.ascii.get(ch as usize) {
+            Some(char) => *char,
+            None => self.face.look_up(ch),
+        };
+        self.x += self.advance;
+        if let Some(prev) = self.prev {
+            self.x += self.unit * self.face.font.kern_unscaled(prev, char.id);
+        }
+        self.prev = Some(char.id);
+        self.advance = self.unit * char.advance;
+        (char.id, self.x)
+    }
+
+    /// The width of everything so far.
+    pub fn width(&self) -> f32 {
+        self.x + self.advance
+    }
 }
 
 impl FontFace {
+    fn new(font: FontArc) -> Arc<Self> {
+        Arc::new(FontFace {
+            id: next_id(),
+            font,
+            ascii: OnceLock::new(),
+        })
+    }
+
+    fn look_up(&self, ch: char) -> Char {
+        let id = self.font.glyph_id(ch);
+        Char {
+            id,
+            advance: self.font.h_advance_unscaled(id),
+        }
+    }
+
+    /// Starts a line of text.
+    pub fn pen(&self, scale: PxScale) -> Pen<'_> {
+        Pen {
+            face: self,
+            ascii: self
+                .ascii
+                .get_or_init(|| Box::new(std::array::from_fn(|i| self.look_up(i as u8 as char)))),
+            unit: self.font.as_scaled(scale).h_scale_factor(),
+            x: 0.0,
+            prev: None,
+            advance: 0.0,
+        }
+    }
+
     /// Pixel scale that makes one em equal `size` pixels (LÖVE's size convention).
     #[inline]
     pub fn scale_for(&self, size: f32) -> PxScale {
@@ -28,10 +107,7 @@ fn default_face() -> Arc<FontFace> {
     static FACE: OnceLock<Arc<FontFace>> = OnceLock::new();
     FACE.get_or_init(|| {
         let font = FontArc::try_from_slice(DEFAULT_FONT_BYTES).expect("bundled font is valid");
-        Arc::new(FontFace {
-            id: next_id(),
-            font,
-        })
+        FontFace::new(font)
     })
     .clone()
 }
@@ -82,10 +158,7 @@ impl Font {
     pub fn from_bytes(bytes: Vec<u8>, size: f32) -> Result<Font> {
         let font = FontArc::try_from_vec(bytes).map_err(|e| Error::Font(e.to_string()))?;
         Ok(Font {
-            face: Arc::new(FontFace {
-                id: next_id(),
-                font,
-            }),
+            face: FontFace::new(font),
             size,
             line_height: 1.0,
         })
@@ -155,53 +228,57 @@ impl Font {
     }
 
     fn line_width(&self, line: &str) -> f32 {
-        let s = self.scaled();
-        let mut w = 0.0;
-        let mut prev: Option<GlyphId> = None;
+        let mut pen = self.face.pen(self.face.scale_for(self.size));
         for ch in line.chars() {
-            let id = s.glyph_id(ch);
-            if let Some(p) = prev {
-                w += s.kern(p, id);
-            }
-            w += s.h_advance(id);
-            prev = Some(id);
+            pen.next(ch);
         }
-        w
+        pen.width()
     }
 
     /// Breaks `text` into lines no wider than `limit` (word wrapping).
     pub fn wrap(&self, text: &str, limit: f32) -> Vec<String> {
+        self.wrap_lines(text, limit).into_iter().map(str::to_string).collect()
+    }
+
+    /// [`wrap`](Self::wrap) without copying: every line is a piece of `text`.
+    pub(crate) fn wrap_lines<'t>(&self, text: &'t str, limit: f32) -> Vec<&'t str> {
         let mut lines = Vec::new();
         for para in text.split('\n') {
-            let mut line = String::new();
+            // The line so far is `para[start..end]`.
+            let (mut start, mut end) = (0, 0);
             let mut line_w = 0.0;
             for word in split_keep_spaces(para) {
                 let ww = self.line_width(word);
+                let line = &para[start..end];
                 if line_w + ww > limit && !line.trim().is_empty() {
-                    lines.push(line.trim_end().to_string());
-                    line.clear();
+                    lines.push(line.trim_end());
+                    start = end;
                     line_w = 0.0;
                     if word.trim().is_empty() {
-                        continue; // drop the space that caused the break
+                        // Drop the space that caused the break.
+                        end += word.len();
+                        start = end;
+                        continue;
                     }
                 }
-                if ww > limit && line.is_empty() {
+                if ww > limit && start == end {
                     // A single word wider than the limit: break it by characters.
                     for ch in word.chars() {
                         let cw = self.line_width(ch.encode_utf8(&mut [0; 4]));
-                        if line_w + cw > limit && !line.is_empty() {
-                            lines.push(std::mem::take(&mut line));
+                        if line_w + cw > limit && start != end {
+                            lines.push(&para[start..end]);
+                            start = end;
                             line_w = 0.0;
                         }
-                        line.push(ch);
+                        end += ch.len_utf8();
                         line_w += cw;
                     }
                     continue;
                 }
-                line.push_str(word);
+                end += word.len();
                 line_w += ww;
             }
-            lines.push(line.trim_end().to_string());
+            lines.push(para[start..end].trim_end());
         }
         lines
     }
@@ -256,10 +333,24 @@ struct AtlasPage {
     pixels: Vec<u8>,
     shelves: Vec<Shelf>,
     next_y: u32,
-    dirty: Option<(u32, u32)>,
+    /// The part that isn't on the GPU yet, as `[x0, y0, x1, y1]`.
+    dirty: Option<[u32; 4]>,
+}
+
+/// The ASCII glyphs of one font at one scale, to find without hashing. `None` is for
+/// those that haven't been needed yet.
+struct AsciiGlyphs {
+    face: u64,
+    px: u32,
+    entries: Box<[Option<Option<GlyphEntry>>; ASCII]>,
 }
 
 impl AtlasPage {
+    fn touch(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let [x0, y0, x1, y1] = self.dirty.unwrap_or([x, y, x, y]);
+        self.dirty = Some([x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)]);
+    }
+
     fn alloc(&mut self, w: u32, h: u32, size: u32) -> Option<(u32, u32)> {
         for shelf in &mut self.shelves {
             if h <= shelf.h && h * 10 >= shelf.h * 7 && shelf.x + w <= size {
@@ -283,6 +374,7 @@ pub(crate) struct GlyphAtlas {
     size: u32,
     pages: Vec<AtlasPage>,
     cache: HashMap<GlyphKey, Option<GlyphEntry>, FxBuild>,
+    ascii: Vec<AsciiGlyphs>,
     white_uv: [f32; 2],
 }
 
@@ -298,6 +390,7 @@ impl GlyphAtlas {
             size: 2048.min(max),
             pages: Vec::new(),
             cache: HashMap::default(),
+            ascii: Vec::new(),
             white_uv: [0.0; 2],
         };
         atlas.reserve_white();
@@ -317,7 +410,7 @@ impl GlyphAtlas {
                 p.pixels[((yy * size + xx) * 4 + 3) as usize] = 255;
             }
         }
-        p.dirty = Some((y, y + 4));
+        p.touch(x, y, 4, 4);
         self.white_uv = [
             (x as f32 + 2.0) / size as f32,
             (y as f32 + 2.0) / size as f32,
@@ -337,12 +430,48 @@ impl GlyphAtlas {
         }
         self.pages.clear();
         self.cache.clear();
+        self.ascii.clear();
         self.reserve_white();
         true
     }
 
     pub fn page_image(&self, page: usize) -> &Image {
         &self.pages[page].image
+    }
+
+    /// Where [`char_glyph`](Self::char_glyph) finds the ASCII glyphs of a font at a
+    /// scale. Valid until the atlas is trimmed.
+    pub fn ascii_set(&mut self, face: &FontFace, scale: PxScale) -> usize {
+        let (face, px) = (face.id, scale.y.to_bits());
+        let found = self.ascii.iter().position(|set| set.face == face && set.px == px);
+        found.unwrap_or_else(|| {
+            let entries = Box::new([None; ASCII]);
+            self.ascii.push(AsciiGlyphs { face, px, entries });
+            self.ascii.len() - 1
+        })
+    }
+
+    /// [`glyph`](Self::glyph) for the glyph of `ch`, which is quicker to find if it's
+    /// an ASCII character.
+    #[inline(always)]
+    pub fn char_glyph(
+        &mut self,
+        set: usize,
+        ch: char,
+        face: &FontFace,
+        id: GlyphId,
+        scale: PxScale,
+    ) -> Option<GlyphEntry> {
+        let i = ch as usize;
+        if i >= ASCII {
+            return self.glyph(face, id, scale);
+        }
+        if let Some(entry) = self.ascii[set].entries[i] {
+            return entry;
+        }
+        let entry = self.glyph(face, id, scale);
+        self.ascii[set].entries[i] = Some(entry);
+        entry
     }
 
     /// Returns the atlas entry for a glyph at a physical pixel scale, rasterizing
@@ -382,8 +511,7 @@ impl GlyphAtlas {
                 page.pixels[i + 3] = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         });
-        let (d0, d1) = page.dirty.unwrap_or((y, y + h + PAD * 2));
-        page.dirty = Some((d0.min(y), d1.max(y + h + PAD * 2)));
+        page.touch(x, y, w + PAD * 2, h + PAD * 2);
         let inv = 1.0 / size as f32;
         Some(GlyphEntry {
             page: page_idx,
@@ -436,12 +564,12 @@ impl GlyphAtlas {
     pub fn flush(&mut self) {
         let size = self.size;
         for page in &mut self.pages {
-            if let Some((y0, y1)) = page.dirty.take() {
-                let y1 = y1.min(size);
-                let start = (y0 * size * 4) as usize;
-                let end = (y1 * size * 4) as usize;
+            if let Some([x0, y0, x1, y1]) = page.dirty.take() {
+                let (x1, y1) = (x1.min(size), y1.min(size));
+                let start = ((y0 * size + x0) * 4) as usize;
+                let end = (((y1 - 1) * size + x1) * 4) as usize;
                 page.image
-                    .write_region(0, y0, size, y1 - y0, &page.pixels[start..end]);
+                    .write_rows(x0, y0, x1 - x0, y1 - y0, &page.pixels[start..end], size * 4);
             }
         }
     }
@@ -462,6 +590,37 @@ mod tests {
             assert!(font.width(l) <= limit + 0.01, "{l:?} too wide");
         }
         assert_eq!(lines.join(" "), text);
+    }
+
+    #[test]
+    fn wrap_edge_cases() {
+        let font = Font::default_with_size(16.0);
+        let w = font.width("m");
+        let wrap = |text: &str, chars: f32| font.wrap(text, w * chars + 0.01);
+        assert_eq!(wrap("", 5.0), [""]);
+        assert_eq!(wrap("a\n\nb", 5.0), ["a", "", "b"]);
+        assert_eq!(wrap("one two", 7.0), ["one two"]);
+        assert_eq!(wrap("one  two", 5.0), ["one", "two"], "the spaces at the break go");
+        assert_eq!(wrap("abcdefgh ij", 3.0), ["abc", "def", "gh", "ij"]);
+        assert_eq!(wrap("a bcdefg", 3.0), ["a", "bcd", "efg"]);
+        assert_eq!(wrap("  indented", 20.0), ["  indented"]);
+        assert_eq!(wrap("ééééé ü", 3.0), ["ééé", "éé", "ü"], "breaks between characters, not bytes");
+    }
+
+    #[test]
+    fn widths_match_the_fonts_own() {
+        let font = Font::default_with_size(17.0);
+        let s = font.scaled();
+        for text in ["Hello, world!", "AVAToTe", "naïve café →", ""] {
+            let mut expected = 0.0;
+            let mut prev = None;
+            for ch in text.chars() {
+                let id = s.glyph_id(ch);
+                expected += prev.map_or(0.0, |p| s.kern(p, id)) + s.h_advance(id);
+                prev = Some(id);
+            }
+            assert!((font.width(text) - expected).abs() < 1e-3, "{text:?}");
+        }
     }
 
     #[test]

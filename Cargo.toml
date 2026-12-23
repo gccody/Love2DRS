@@ -78,11 +78,17 @@ block2 = { version = "0.6", optional = true }
 
 # Dependencies (wgpu, image decoding, audio) are compiled with optimizations even in
 # debug builds of the examples so they stay smooth while iterating.
+# Their debug info is most of what a `target` directory holds, and each example gets
+# its own copy. Backtraces still name every function without it, with the lines of this
+# crate and the examples.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
+# Each example is small, so optimizing across its own pieces only makes builds bigger.
 [profile.dev]
 opt-level = 1
+lto = "off"
 
 # Asset paths are relative to the package root and keep their name in the app,
 # so `new_image("assets/x.png")` works on every platform.

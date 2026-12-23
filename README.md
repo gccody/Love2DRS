@@ -42,12 +42,16 @@ love2drs = { git = "https://github.com/gccody/Love2DRS" }
 
 # Recommended: compile dependencies (wgpu, image decoding, audio) with optimizations
 # even in debug builds. Without this, `cargo run` builds of your game can be very slow.
+# And leave out their debug info, which would make up more than half of `target`.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 ```
 
 Cargo only applies `[profile.*]` settings from your own `Cargo.toml`, not from a
-dependency's, so this has to go in your game's manifest. Rust 1.88 or newer is required.
+dependency's, so this has to go in your game's manifest. A panic's backtrace still has the lines of
+your own code, and names the functions of dependencies. To step through love2drs itself in a
+debugger, set `debug = true` under `[profile.dev.package.love2drs]`. Rust 1.88 or newer is required.
 
 love2drs runs on Windows, macOS, Linux (X11 and Wayland), [Android and iOS](#android-and-ios). On Linux, building needs a few
 system headers: `sudo apt install pkg-config libudev-dev libasound2-dev` on Debian/Ubuntu, or
@@ -97,12 +101,16 @@ Some differences from LÖVE:
 - **A minimized game keeps running at 30 fps.** `draw` isn't called (as in LÖVE's `love.run`), but
   `update`, input and audio carry on. Check `ctx.window.is_minimized()` to pause instead. The same
   goes for a window that can't be seen: covered on macOS, or behind a locked or sleeping screen.
+- **A frame that's the same as the last isn't drawn again.** `update` and `draw` run as always, but
+  while the picture stays the same, the GPU and the display are left alone. That goes for a menu, a
+  paused game, or a board waiting for a move, and it needs nothing from the game. See
+  [Battery](#battery).
 - **No custom `love.run`, but a frame cap instead.** LÖVE games save battery by writing their own
   loop around `love.event.wait`. Here, `ctx.timer.set_max_fps(Some(20.0))` makes the loop sleep
-  between frames while the game is quiet, and any input still runs a frame at once. Drawing every
-  refresh of a phone's screen when nothing moves is most of what drains its battery.
-  `Conf::low_power(true)` is `t.graphics.lowpower`.
-
+  between frames while the game is quiet, and any input still runs a frame at once.
+- **A laptop with two GPUs uses the integrated one on battery**, and the faster one on mains power.
+  `Conf::low_power(true)` (`t.graphics.lowpower`) always picks the integrated one, and
+  `Conf::high_performance(true)` always the faster one. It's decided once, when the game starts.
 - **Optional arguments become builders.** `love.graphics.draw(img, x, y, r, sx, sy, ox, oy)` is
   `g.draw_ex(&img, DrawParams::at(x, y).rotation(r).scale(2.0).centered())`. The plain
   `g.draw(&img, x, y)` covers the common case.
@@ -117,7 +125,7 @@ Some differences from LÖVE:
 
 Draw calls are never sent to the GPU directly:
 
-- Sprites, glyphs and shapes are recorded as 48-byte quad/triangle instances that the vertex shader
+- Sprites, glyphs and shapes are recorded as 48-byte instances of four corners that the vertex shader
   expands, instead of four vertices plus six indices (104 bytes). Consecutive draws that share a
   texture, blend mode, shader and scissor are merged into a single GPU draw call. At the end of the
   frame everything is uploaded through one mapped buffer that's reused from frame to frame.
@@ -141,6 +149,30 @@ development machine (release build, vsync off):
 At 100,000 sprites a frame is roughly 1.5 ms of recording the draws, 0.8 ms of uploading the
 instances (48 bytes per sprite) and 0.25 ms of the example's own update loop.
 For geometry that doesn't move, a `SpriteBatch` avoids that cost entirely.
+
+## Battery
+
+What a game costs while little happens is mostly drawing and showing frames nobody can tell apart.
+love2drs keeps that down by itself:
+
+- **Unchanged frames are skipped.** What `draw` recorded is compared with the frame in the window, and
+  if it's the same, nothing is sent to the GPU. A timer then keeps `update` running at the display's
+  rate. A still menu takes a third to a tenth of the CPU it did before on macOS, Windows, Linux and iOS,
+  and presents one frame a second instead of 60 to 240. Anything that changes the picture counts: a moved sprite, a new
+  uniform, pixels written to an image, a canvas that builds on its last contents.
+- **Sound sleeps.** After 10 seconds with nothing playing and no input the audio stream is paused, so
+  its thread stops waking up 100 times a second. Any input wakes it, ready for the sound that may
+  follow. A sound that comes out of nowhere after such a silence can start about a tenth of a second late.
+- **A window that can't be seen** isn't drawn.
+
+What a game can do: draw the same thing while nothing happens (an idle animation that moves by a hundredth
+of a pixel is a new picture), and lower `ctx.timer.set_max_fps` when it's quiet, which also saves
+running `update` and `draw`.
+
+`Conf::skip_unchanged(false)` draws every frame. That's for something that hooks into the game's
+frames to draw over them, such as a recorder's overlay, and freezes when they stop. Steam's overlay
+does, so in a game Steam started on a desktop every frame is drawn anyway (on a Steam Deck the overlay is the
+system's, and frames are skipped). With vsync off nothing is skipped either.
 
 ## Android and iOS
 
@@ -306,12 +338,12 @@ above were captured this way. In game code, call `ctx.graphics.capture_screensho
 ## Where the time goes
 
 Set `LOVE2DRS_FRAME_LOG=1` and any love2drs game prints a line a second to stderr: how many frames
-it drew, how often the loop woke up, how busy the main thread was, how much of a core the whole
+it ran (and how many of those were the same as the one before and not drawn), how often the loop woke up, how busy the main thread was, how much of a core the whole
 process used, the milliseconds each part of a frame took, and the GPU's time for each render pass
 (where the driver can time them).
 
 ```text
-love2drs: 240 frames, 240 wakeups (0 by the OS) in 1.00 s, busy 5.4%, cpu 9.8% | ms per frame:
+love2drs: 240 frames (0 unchanged), 240 wakeups (0 by the OS) in 1.00 s, busy 5.4%, cpu 9.8% | ms per frame:
 input 0.00, update 0.01, draw 0.05, acquire 3.79, encode 0.06, submit 0.10, present 0.10 | 2 passes,
 28 draws per frame | gpu ms per pass: 0.142 + 0.120 = 6.3% busy
 ```
@@ -358,6 +390,7 @@ src/
     color.rs        Color
   input/            keyboard and mouse
   audio.rs          lock-free sources mixed by rodio
+  audio_stream.rs   the output device: opening it, and pausing it while it's quiet
   math.rs           Transform, RNG, noise, fast sin_cos
   timer.rs, window.rs
 examples/           runnable demos and games

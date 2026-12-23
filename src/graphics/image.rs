@@ -16,6 +16,8 @@ pub(crate) struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub texture_layout: wgpu::BindGroupLayout,
+    /// How many times a texture or sprite batch got new contents.
+    writes: AtomicU64,
     samplers: Vec<wgpu::Sampler>,
 }
 
@@ -69,8 +71,19 @@ impl Gpu {
             device,
             queue,
             texture_layout,
+            writes: AtomicU64::new(0),
             samplers,
         }
+    }
+
+    /// Something draws read from has changed, so the same draws may now look different.
+    pub fn wrote(&self) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Goes up whenever [`wrote`](Self::wrote) is called.
+    pub fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     fn sampler(&self, filter: FilterMode, wrap: WrapMode) -> &wgpu::Sampler {
@@ -281,6 +294,12 @@ impl Image {
             (w * h * 4) as usize,
             "pixel buffer has the wrong size"
         );
+        self.write_rows(x, y, w, h, rgba, w * 4);
+    }
+
+    /// Writes a rectangle whose rows are `stride` bytes apart in `data`.
+    pub(crate) fn write_rows(&self, x: u32, y: u32, w: u32, h: u32, data: &[u8], stride: u32) {
+        self.inner.gpu.wrote();
         self.inner.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.inner.texture,
@@ -288,10 +307,10 @@ impl Image {
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w * 4),
+                bytes_per_row: Some(stride),
                 rows_per_image: Some(h),
             },
             wgpu::Extent3d {
