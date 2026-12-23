@@ -226,6 +226,18 @@ struct Prepared {
     manifest: PathBuf,
 }
 
+impl Prepared {
+    /// Deletes the steps on the way to a finished package. Each holds the whole game
+    /// again, and the next build makes all of them anew.
+    fn clean_up(&self, steps: &[&str]) {
+        let libs = self.libs.iter().map(|(path, _)| path.clone());
+        for file in steps.iter().map(|step| self.work.join(step)).chain(libs) {
+            // One that's left only takes up space.
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 fn prepare(
     project: &Project,
     options: &Options,
@@ -375,6 +387,7 @@ fn build_apk(
             .out_dir("android")?
             .join(format!("{}-{}.apk", project.name, options.profile_dir()));
     sign(sdk, options, &aligned, &apk)?;
+    prepared.clean_up(&["base.apk", "unaligned.apk", "aligned.apk"]);
     Ok(apk)
 }
 
@@ -443,6 +456,8 @@ fn build_bundle(
         .out_dir("android")?
         .join(format!("{}-release.aab", project.name));
     sign_bundle(options, &unsigned, &bundle)?;
+    let _ = std::fs::remove_dir_all(&symbols_dir);
+    prepared.clean_up(&["bundle-linked.apk", "bundle-base.zip", "bundle-unsigned.aab"]);
     Ok(bundle)
 }
 
@@ -617,7 +632,7 @@ fn compile(project: &Project, options: &Options, sdk: &Sdk, abi: Abi) -> Result<
 
 /// Runs as `rustc` during an Android build (see [`compile`]), turning the game's
 /// crate into a library. Cargo still expects the executable it asked for, so the
-/// library is also copied to that name.
+/// library also gets that name.
 ///
 /// Returns `None` if this process isn't acting as a wrapper.
 pub fn rustc_wrapper() -> Option<i32> {
@@ -631,12 +646,22 @@ pub fn rustc_wrapper() -> Option<i32> {
         .map_or(101, |status| status.code().unwrap_or(101));
     if code == 0
         && let Some((library, executable)) = output
-        && let Err(e) = std::fs::copy(&library, &executable)
+        && let Err(e) = give_second_name(&library, &executable)
     {
         eprintln!("error: {}: {e}", library.display());
         return Some(1);
     }
     Some(code)
+}
+
+/// Makes `to` the same file as `from`, or a copy where the disk can't do that. The
+/// library is a big file to keep twice.
+fn give_second_name(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(to) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(drop))
 }
 
 /// Changes `--crate-type bin` to `cdylib` if these are rustc's arguments for the
@@ -1209,6 +1234,19 @@ mod tests {
         let mut game_lib = args("my_game", "lib");
         assert_eq!(retarget_game_crate(&mut game_lib, "my_game"), None);
         assert_eq!(game_lib[3], "lib");
+    }
+
+    #[test]
+    fn a_library_with_two_names_is_kept_once() {
+        let dir = std::env::temp_dir().join(format!("love2drs-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (library, executable) = (dir.join("libgame.so"), dir.join("game"));
+        std::fs::write(&executable, "from the build before").unwrap();
+        std::fs::write(&library, "new").unwrap();
+        give_second_name(&library, &executable).unwrap();
+        assert_eq!(std::fs::read_to_string(&executable).unwrap(), "new");
+        assert!(library.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
